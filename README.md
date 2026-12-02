@@ -1,5 +1,7 @@
 # hdslave Psychic
 
+> **Work in progress.**
+
 **A generative analog-style dual-sequencer synthesizer (Labyrinth panel & flow) as a CLAP plug-in for the Akai MPC Sample.**
 
 <table>
