@@ -71,6 +71,18 @@ struct Plugin
     struct PageValue { unsigned queued = 0; float tellValue = 0; bool tell = false; };
     PageValue edits[paramCount] {};
     std::atomic<bool> pageWaiting { false };
+    // Reports the host refused (its queue full, or none in a flush), kept per parameter; only process and flush touch
+    // them, and never both at once. A button's release goes again at the start of the next block or flush, before its
+    // events (a new press there then has a release of its own), always 0. A value the engine set goes again at the end
+    // of the next one, as its parameter's value then, so a value the host sends there wins. Both not for recording,
+    // as at first.
+    bool resend[paramCount] {};
+    bool releasesWaiting = false, valuesWaiting = false;
+    // Parameters the host set itself since the kept page values were last retried: a page value still kept for one is
+    // older than the host's, and retryPageValues drops it. The kept page values (edits) are the exchange's, which
+    // handle does not hold and the audio side never waits for, so handle only marks them here; this, like resend, is
+    // the audio side's.
+    bool hostSet[paramCount] {};
     Engine engine;
     bool active = false;
 };
@@ -196,6 +208,66 @@ bool pushValue (const clap_output_events* out, uint32_t time, clap_id id, double
     return out->try_push (out, &back.header);
 }
 
+// A report the host refused waits for its next callback, so ask for one: a block while active (a host may not run a
+// sleeping instrument), a flush while not. An inactive flush with no output queue asks for nothing: a host that
+// answered with another such flush would loop. The next flush with a queue, or the next block, sends it.
+void askToReport (Plugin& p, const clap_output_events* out)
+{
+    if (p.active)
+    {
+        if (p.host->request_process) p.host->request_process (p.host);
+    }
+    else if (out && p.hostParams && p.hostParams->request_flush)
+        p.hostParams->request_flush (p.host);
+}
+
+// A value the plug-in set itself, for the host (pushValue); one the host refuses is kept for resendReports. A value
+// heard is the latest, and an older one kept for its parameter is done with; a release heard leaves an older kept
+// release to go (each press is released).
+void report (Plugin& p, const clap_output_events* out, uint32_t time, int index, double value)
+{
+    const bool refused = ! pushValue (out, time, paramTable[index].id, value);
+    if (paramTable[index].kind == Kind::button)
+    {
+        p.resend[index] |= refused;
+        p.releasesWaiting |= refused;
+    }
+    else
+    {
+        p.resend[index] = refused;
+        p.valuesWaiting |= refused;
+    }
+}
+
+// The reports the host refused, again at `time`: the buttons' releases (`releases`: at a call's start, always 0, and
+// resent a release never presses again), or the values the engine set (at a call's end: each parameter's value now,
+// so the latest wins). True if any is refused again.
+bool resendReports (Plugin& p, const clap_output_events* out, uint32_t time, bool releases)
+{
+    bool& waiting = releases ? p.releasesWaiting : p.valuesWaiting;
+    if (! waiting)
+        return false;
+    bool refused = false;
+    for (uint32_t i = 0; i < paramCount; ++i)
+        if (p.resend[i] && (paramTable[i].kind == Kind::button) == releases)
+        {
+            const double value = releases ? 0.0 : (double) p.values[i].load (std::memory_order_relaxed);
+            p.resend[i] = ! pushValue (out, time, paramTable[i].id, value);
+            refused |= p.resend[i];
+        }
+    waiting = refused;
+    return refused;
+}
+
+// A block's or flush's end: the engine's values the host refused before go again, after the call's own events; if
+// anything still waits (a release goes at the next call's start), ask for that call.
+void finishReports (Plugin& p, const clap_output_events* out, uint32_t time)
+{
+    resendReports (p, out, time, false);
+    if (p.releasesWaiting || p.valuesWaiting)
+        askToReport (p, out);
+}
+
 // One event: parameter values go to the engine at once; notes transpose (and, stopped, trigger) it. What it sends
 // back goes at the event's time, or the block's last frame for an event stamped past the block.
 void handle (Plugin& p, const clap_event_header* e, const clap_output_events* out, uint32_t lastFrame)
@@ -212,13 +284,18 @@ void handle (Plugin& p, const clap_event_header* e, const clap_output_events* ou
                 break;
             const auto& info = paramTable[index];
             const float value = clampParam (info, (float) v->value);
+            // The host's own value: an engine value it refused before is done with, and so is a page value kept for
+            // it (dropped by retryPageValues, which holds the exchange that guards it). A release kept for a button
+            // still goes: each press is released.
+            if (info.kind != Kind::button) p.resend[index] = false;
+            p.hostSet[index] = true;
             if (info.kind == Kind::button)
             {
-                // A press acts once; the button then reports itself released.
+                // A press acts once; the button then reports itself released (kept if the host refuses it).
                 if (value >= 0.5f)
                 {
                     p.engine.press (info.id);
-                    pushValue (out, std::min (e->time, lastFrame), info.id, 0.0);
+                    report (p, out, std::min (e->time, lastFrame), index, 0.0);
                 }
                 p.values[index].store (0.0f, std::memory_order_relaxed);
                 break;
@@ -247,10 +324,12 @@ void handle (Plugin& p, const clap_event_header* e, const clap_output_events* ou
 }
 
 // Flush can deliver values even while stopped. A press waits for process and its transport,
-// and later edits wait behind it. Keep the last undelivered value if the host's output queue fills.
+// and later edits wait behind it. A value the host's output queue refuses is kept for retryPageValues, which sends it
+// after the call's own events.
 void takePageCommands (Plugin& p, const clap_output_events* out, bool allowPress)
 {
     if (!p.pageWaiting.load (std::memory_order_acquire) || !tryLockAudio (p)) return;
+    bool refused = false;
     uint64_t now = 0;
     while (p.taken != p.written)
     {
@@ -278,24 +357,45 @@ void takePageCommands (Plugin& p, const clap_output_events* out, bool allowPress
             if (--pending.queued == 0) p.feed.preview[i].store (ScreenFeed::noEdit, std::memory_order_release);
             pending.tellValue = edit.value;
             pending.tell = !pushValue (out, 0, edit.id, edit.value, 0);
+            refused |= pending.tell;
+            p.resend[i] = false; // the page's value is the latest: an engine report kept for it is done with
+            p.hostSet[i] = false; // ...and the host's own value before it too
         }
         ++p.taken;
     }
-    bool waiting = p.taken != p.written;
+    unlock (p); // pageWaiting stays: retryPageValues settles it at the call's end
+    if (refused)
+        askToReport (p, out);
+}
+
+// The page values the host refused before, again at `time`, after the call's own events (a block's last frame, or a
+// flush's end). One the host set itself in this call or since (hostSet) keeps the host's value, and the page's older
+// one is dropped (as publish drops one the engine changed since). If the main thread has the exchange, they wait.
+void retryPageValues (Plugin& p, const clap_output_events* out, uint32_t time)
+{
+    if (!p.pageWaiting.load (std::memory_order_acquire) || !tryLockAudio (p)) return;
+    bool refused = false;
     for (uint32_t i = 0; i < paramCount; ++i)
     {
         auto& pending = p.edits[i];
-        if (pending.tell) pending.tell = !pushValue (out, 0, paramTable[i].id, pending.tellValue, 0);
-        waiting |= pending.tell;
+        if (p.hostSet[i])
+        {
+            p.hostSet[i] = false;
+            pending.tell = false;
+        }
+        if (pending.tell) pending.tell = !pushValue (out, time, paramTable[i].id, pending.tellValue, 0);
+        refused |= pending.tell;
     }
-    p.pageWaiting.store (waiting, std::memory_order_release);
+    p.pageWaiting.store (p.taken != p.written || refused, std::memory_order_release);
     unlock (p);
+    if (refused)
+        askToReport (p, out);
 }
 
 // What the engine changed itself (Bit Flip, Bit Shift, Corrupt, Recall), as the parameters' values the host hears at
-// `time`, and a buffer Save wrote. If the main thread has the exchange, they wait for a later block (the engine keeps
-// them). If it loaded values since `since` (the loads count when the block began), those stand: the engine's changes
-// are dropped, and the next block gives the engine the loaded values again.
+// `time` (one it refuses is kept: report), and a buffer Save wrote. If the main thread has the exchange, they wait for
+// a later block (the engine keeps them). If it loaded values since `since` (the loads count when the block began),
+// those stand: the engine's changes are dropped, and the next block gives the engine the loaded values again.
 void publish (Plugin& p, const clap_output_events* out, uint32_t time, uint32_t since)
 {
     if (! tryLockAudio (p))
@@ -307,8 +407,10 @@ void publish (Plugin& p, const clap_output_events* out, uint32_t time, uint32_t 
         if (! loaded)
         {
             p.audioValuesMoved = true;
-            p.values[paramIndex (id)].store (value, std::memory_order_relaxed);
-            pushValue (out, time, id, value);
+            const int index = paramIndex (id);
+            p.values[index].store (value, std::memory_order_relaxed);
+            p.edits[index].tell = false; // newer than a page value kept for it (this holds the exchange that guards it)
+            report (p, out, time, index, value);
         }
     if (loaded)
         p.mainChanged.store (true, std::memory_order_release);
@@ -325,16 +427,20 @@ void publish (Plugin& p, const clap_output_events* out, uint32_t time, uint32_t 
 }
 
 // Outside process (never at the same time as it): on the audio thread while active, on the main thread while not, when
-// the engine is not running either. Events act as they do in process, buttons too, all at once.
+// the engine is not running either. Events act as they do in process, buttons too, all at once. Releases the host
+// refused before go first; values it refused (the page's, the engine's) after the events.
 void paramsFlush (const clap_plugin* plugin, const clap_input_events* in, const clap_output_events* out)
 {
     auto& p = of (plugin);
     const uint32_t since = p.loads.load (std::memory_order_acquire);
+    resendReports (p, out, 0, true);
     takePageCommands (p, out, false);
     const uint32_t count = in ? in->size (in) : 0;
     for (uint32_t i = 0; i < count; ++i)
         handle (p, in->get (in, i), out, 0);
     publish (p, out, 0, since);
+    retryPageValues (p, out, 0);
+    finishReports (p, out, 0);
     publishScreen (p);
 }
 
@@ -620,6 +726,9 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
         p.engine.setBuffer (p.bufferFull.load (std::memory_order_relaxed), values);
     }
 
+    // Releases the host refused before go at frame 0, before the block's own events (a press there has its own). Here
+    // and at the block's end, each is called only when something waits: a block where nothing does pays a test each.
+    if (p.releasesWaiting) resendReports (p, process->out_events, 0, true);
     takePageCommands (p, process->out_events, false);
 
     // Settings at the block's first frame come first, the transport after them: a setting the host sends with Play
@@ -677,8 +786,10 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
         if (in->get (in, next)->time != 0 || ! setting (in->get (in, next)))
             handle (p, in->get (in, next), process->out_events, last);
 
-    // What the engine changed itself, heard by the host at the block's end.
+    // What the engine changed itself, heard by the host at the block's end, and the values it refused before.
     publish (p, process->out_events, last, since);
+    if (p.pageWaiting.load (std::memory_order_relaxed)) retryPageValues (p, process->out_events, last);
+    if (p.releasesWaiting || p.valuesWaiting) finishReports (p, process->out_events, last);
     publishScreen (p);
     // Never "sleep": the sequencers must hear the next Play, which is no event. (Melodee puts an idle instrument to
     // sleep itself, and the engine skips its own work while the VCAs are closed.)

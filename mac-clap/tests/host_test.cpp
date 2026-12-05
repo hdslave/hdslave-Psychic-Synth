@@ -1,9 +1,13 @@
 #include <clap/clap.h>
 
+#include "../src/melodee_screen.h"
+
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -220,6 +224,524 @@ std::string resolveBinaryPath (const std::string& clapPath, std::string& baseOut
     return clapPath;
 #endif
 }
+
+// Reports a host refuses (0.1.5) -------------------------------------------------------------------------------------
+// The plug-in inside the bundle (src/psychic.cpp, exported as hdslave_inner_clap_entry), driven directly: a desktop
+// host may refuse an output event when its queue is full, and may flush an instance that is not active. What the
+// plug-in could not send is kept and sent later, asks for a block (or a flush, inactive), and a flush with no output
+// queue asks for nothing from inside it.
+namespace reports
+{
+int checks = 0, failures = 0;
+#define RCHECK(c) do { ++reports::checks; if (! (c)) { ++reports::failures; std::fprintf (stderr, "FAIL: %s:%d  %s\n", __FILE__, __LINE__, #c); } } while (0)
+
+int processRequests = 0, flushRequests = 0;
+void CLAP_ABI rescan (const clap_host_t*, clap_param_rescan_flags) {}
+void CLAP_ABI clear (const clap_host_t*, clap_id, clap_param_clear_flags) {}
+void CLAP_ABI requestFlush (const clap_host_t*) { ++flushRequests; }
+const clap_host_params_t hostParams { rescan, clear, requestFlush };
+const void* CLAP_ABI extension (const clap_host_t*, const char* id) { return std::strcmp (id, CLAP_EXT_PARAMS) == 0 ? &hostParams : nullptr; }
+void CLAP_ABI nothing (const clap_host_t*) {}
+void CLAP_ABI requestProcess (const clap_host_t*) { ++processRequests; }
+const clap_host_t host { CLAP_VERSION, nullptr, "report test", "hdslave", "", "1", extension, nothing, requestProcess, nothing };
+
+struct In
+{
+    std::vector<clap_event_param_value_t> list;
+    void param (uint32_t time, clap_id id, double value)
+    {
+        clap_event_param_value_t e {};
+        e.header = { sizeof (e), time, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE, 0 };
+        e.param_id = id;
+        e.note_id = e.port_index = e.channel = e.key = -1;
+        e.value = value;
+        list.push_back (e);
+    }
+    static uint32_t CLAP_ABI size (const clap_input_events_t* l) { return uint32_t (static_cast<const In*> (l->ctx)->list.size()); }
+    static const clap_event_header_t* CLAP_ABI get (const clap_input_events_t* l, uint32_t i) { return &static_cast<const In*> (l->ctx)->list[i].header; }
+    clap_input_events_t events { this, size, get };
+};
+
+// The host's output queue: `rejected` refuses one parameter's values (a full queue), which are then not recorded.
+struct Out
+{
+    struct Value { clap_id id; double value; uint32_t time, flags; };
+    std::vector<Value> values;
+    clap_id rejected = CLAP_INVALID_ID;
+    clap_id rejectedAtZero = CLAP_INVALID_ID; // refused at a call's first frame only
+    clap_id rejectedOnce = CLAP_INVALID_ID;   // its next value refused, the later ones taken
+    static bool CLAP_ABI push (const clap_output_events_t* l, const clap_event_header_t* h)
+    {
+        auto* self = static_cast<Out*> (l->ctx);
+        if (h->space_id == CLAP_CORE_EVENT_SPACE_ID && h->type == CLAP_EVENT_PARAM_VALUE)
+        {
+            const auto* v = reinterpret_cast<const clap_event_param_value_t*> (h);
+            if (v->param_id == self->rejected || (v->param_id == self->rejectedAtZero && h->time == 0)) return false;
+            if (v->param_id == self->rejectedOnce)
+            {
+                self->rejectedOnce = CLAP_INVALID_ID;
+                return false;
+            }
+            self->values.push_back ({ v->param_id, v->value, h->time, h->flags });
+        }
+        return true;
+    }
+    clap_output_events_t list { this, push };
+    std::vector<double> of (clap_id id) const
+    {
+        std::vector<double> found;
+        for (const auto& v : values) if (v.id == id) found.push_back (v.value);
+        return found;
+    }
+    // How many times `id` was heard at `value`, each checked for `flags`.
+    int heard (clap_id id, double value, uint32_t flags) const
+    {
+        int n = 0;
+        for (const auto& v : values)
+            if (v.id == id && v.value == value)
+            {
+                ++n;
+                RCHECK (v.flags == flags);
+            }
+        return n;
+    }
+};
+
+struct Inner
+{
+    const clap_plugin_t* plugin = nullptr;
+    const clap_plugin_params_t* params = nullptr;
+    const melodee_screen_t* screen = nullptr;
+    std::map<std::string, clap_id> ids;
+    bool active = false;
+    explicit Inner (const clap_plugin_factory_t* f)
+    {
+        plugin = f->create_plugin (f, &host, f->get_plugin_descriptor (f, 0)->id);
+        RCHECK (plugin && plugin->init (plugin));
+        params = static_cast<const clap_plugin_params_t*> (plugin->get_extension (plugin, CLAP_EXT_PARAMS));
+        screen = static_cast<const melodee_screen_t*> (plugin->get_extension (plugin, MELODEE_SCREEN_CLAP));
+        for (uint32_t i = 0; i < params->count (plugin); ++i)
+        {
+            clap_param_info_t info {};
+            params->get_info (plugin, i, &info);
+            ids[info.name] = info.id;
+        }
+        activate();
+    }
+    ~Inner()
+    {
+        if (active) deactivate();
+        plugin->destroy (plugin);
+    }
+    void activate()
+    {
+        RCHECK (plugin->activate (plugin, 48000.0, 1, 512) && plugin->start_processing (plugin));
+        active = true;
+    }
+    void deactivate()
+    {
+        plugin->stop_processing (plugin);
+        plugin->deactivate (plugin);
+        active = false;
+    }
+    clap_id id (const char* name)
+    {
+        const auto it = ids.find (name);
+        RCHECK (it != ids.end());
+        return it == ids.end() ? CLAP_INVALID_ID : it->second;
+    }
+    double value (const char* name)
+    {
+        double v = -1.0;
+        params->get_value (plugin, id (name), &v);
+        return v;
+    }
+    // One 128-frame block, no transport (stopped).
+    void block (In& in, Out& out)
+    {
+        float l[128] {}, r[128] {};
+        float* outs[2] = { l, r };
+        clap_audio_buffer_t buffer { outs, nullptr, 2, 0, 0 };
+        clap_process_t p {};
+        p.frames_count = 128;
+        p.audio_outputs = &buffer;
+        p.audio_outputs_count = 1;
+        p.in_events = &in.events;
+        p.out_events = &out.list;
+        RCHECK (plugin->process (plugin, &p) != CLAP_PROCESS_ERROR);
+    }
+    void flush (In* in, Out* out) { params->flush (plugin, in ? &in->events : nullptr, out ? &out->list : nullptr); }
+    bool input (uint32_t kind)
+    {
+        const melodee_screen_input_t e { kind, 1, 0 };
+        return screen && screen->input (plugin, &e);
+    }
+};
+
+// A button's release the host refuses is kept, asks for a block, and the next block or flush sends it once: 0, not for
+// recording, as at first. Resending it never presses the button again.
+void buttonReleaseRetry (const clap_plugin_factory_t* f)
+{
+    enum class First { process, flush, noOutput };
+    for (const char* name : { "Bit Shift 1", "Bit Flip 1" })
+        for (auto first : { First::process, First::flush, First::noOutput })
+            for (bool inBlock : { false, true })
+            {
+                Inner a (f);
+                In setup, press, none;
+                Out ignored, out;
+                setup.param (0, a.id ("Bits 1"), 1); // the write head on bit 1: a shift makes 2, a flip 0
+                a.block (setup, ignored);
+                const clap_id button = a.id (name);
+                out.rejected = button;
+                press.param (first == First::process ? 17 : 0, button, 1.0);
+                const int before = processRequests;
+                if (first == First::process) a.block (press, out);
+                else a.flush (&press, first == First::noOutput ? nullptr : &out);
+                RCHECK (processRequests > before);
+                const double pressed = a.value ("Bits 1");
+                RCHECK (pressed == (std::string (name) == "Bit Shift 1" ? 2 : 0));
+                out.rejected = CLAP_INVALID_ID;
+                out.values.clear();
+                if (inBlock) a.block (none, out);
+                else a.flush (&none, &out);
+                RCHECK (out.heard (button, 0.0, CLAP_EVENT_DONT_RECORD) == 1);
+                for (const auto& v : out.values)
+                    if (v.id == button) RCHECK (v.time == 0); // the start of the block or flush, before its own events
+                a.flush (&none, &out);
+                a.block (none, out);
+                RCHECK (out.heard (button, 0.0, CLAP_EVENT_DONT_RECORD) == 1);
+                RCHECK (a.value (name) == 0 && a.value ("Bits 1") == pressed);
+            }
+}
+
+// A button pressed through a flush while inactive acts there, as it always has, and reports itself released. Refused,
+// the release asks for a flush (not a block) and the next flush sends it, once.
+void inactiveButtonRelease (const clap_plugin_factory_t* f)
+{
+    for (bool refuse : { false, true })
+    {
+        Inner a (f);
+        In setup, press, none;
+        Out ignored, out;
+        setup.param (0, a.id ("Bits 1"), 1);
+        a.block (setup, ignored);
+        const clap_id button = a.id ("Bit Shift 1");
+        a.deactivate();
+        if (refuse) out.rejected = button;
+        press.param (0, button, 1.0);
+        const int flushesBefore = flushRequests, processBefore = processRequests;
+        a.flush (&press, &out);
+        RCHECK (a.value ("Bits 1") == 2);
+        RCHECK (refuse ? flushRequests > flushesBefore : flushRequests == flushesBefore);
+        RCHECK (processRequests == processBefore);
+        if (refuse)
+        {
+            out.rejected = CLAP_INVALID_ID;
+            a.flush (&none, &out);
+        }
+        RCHECK (out.heard (button, 0.0, CLAP_EVENT_DONT_RECORD) == 1);
+        a.activate();
+        a.block (none, out);
+        a.block (none, out);
+        RCHECK (out.heard (button, 0.0, CLAP_EVENT_DONT_RECORD) == 1 && a.value ("Bits 1") == 2);
+    }
+}
+
+// An inactive flush with no output queue keeps what it could not send for a later flush and asks for no flush from
+// inside it (a host answering with another such flush would loop): a release refused in a block, a press made in that
+// flush (it acts, as it always has), a page edit.
+void nullFlushNoLoop (const clap_plugin_factory_t* f)
+{
+    Inner a (f);
+    In setup, press, flip, none;
+    Out ignored, out;
+    setup.param (0, a.id ("Bits 1"), 1);
+    a.block (setup, ignored);
+    const clap_id shift = a.id ("Bit Shift 1"), flipped = a.id ("Bit Flip 2"), bits = a.id ("Bits 1");
+    out.rejected = shift;
+    press.param (0, shift, 1.0);
+    a.block (press, out);
+    a.deactivate();
+    RCHECK (a.input (MELODEE_SCREEN_PUSH) && a.input (MELODEE_SCREEN_PUSH)); // the cell editor, then SEQ 1's bit 1
+    RCHECK (a.value ("Bits 1") == 3);
+    const double bits2 = a.value ("Bits 2");
+    const int before = flushRequests;
+    flip.param (0, flipped, 1.0);
+    a.flush (&flip, nullptr);
+    const double after = a.value ("Bits 2");
+    RCHECK (after != bits2);
+    a.flush (&none, nullptr);
+    a.flush (nullptr, nullptr);
+    RCHECK (flushRequests == before);
+    out.rejected = CLAP_INVALID_ID;
+    out.values.clear();
+    a.flush (&none, &out);
+    RCHECK (out.heard (shift, 0.0, CLAP_EVENT_DONT_RECORD) == 1 && out.heard (flipped, 0.0, CLAP_EVENT_DONT_RECORD) == 1);
+    RCHECK (out.heard (bits, 3.0, 0) == 1 && a.value ("Bits 2") == after);
+}
+
+// A value the engine set itself (Bit Shift's Bits) that the host refuses is kept, asks to be run (or flushed,
+// inactive), and goes in the next block or flush, not for recording, as at first. The latest wins: two refused
+// shifts send the second alone, once. A value the host sets meanwhile is not echoed back.
+void engineReportRetry (const clap_plugin_factory_t* f)
+{
+    for (bool active : { true, false })
+    {
+        Inner a (f);
+        In setup;
+        Out ignored, out;
+        setup.param (0, a.id ("Bits 1"), 1);
+        a.block (setup, ignored);
+        const clap_id bits = a.id ("Bits 1"), shift = a.id ("Bit Shift 1");
+        if (! active) a.deactivate();
+        auto call = [&] (clap_id id, double value) {
+            In in;
+            if (id != CLAP_INVALID_ID) in.param (0, id, value);
+            if (active) a.block (in, out);
+            else a.flush (&in, &out);
+        };
+        out.rejected = bits;
+        const int processBefore = processRequests, flushesBefore = flushRequests;
+        call (shift, 1.0);
+        call (shift, 1.0);
+        RCHECK (a.value ("Bits 1") == 4);
+        RCHECK (active ? processRequests > processBefore : flushRequests > flushesBefore);
+        RCHECK (active ? flushRequests == flushesBefore : processRequests == processBefore);
+        out.rejected = CLAP_INVALID_ID;
+        call (CLAP_INVALID_ID, 0);
+        RCHECK (out.of (bits) == std::vector<double> { 4 } && out.heard (bits, 4.0, CLAP_EVENT_DONT_RECORD) == 1);
+        call (CLAP_INVALID_ID, 0);
+        RCHECK (out.of (bits).size() == 1);
+        out.rejected = bits;
+        call (shift, 1.0);
+        RCHECK (a.value ("Bits 1") == 8);
+        out.rejected = CLAP_INVALID_ID;
+        out.values.clear();
+        call (bits, 5.0);
+        call (CLAP_INVALID_ID, 0);
+        RCHECK (out.of (bits).empty() && a.value ("Bits 1") == 5);
+    }
+}
+
+// A value the page set that the host refuses was already kept for the next block or flush; it now also asks to be
+// run (or flushed, inactive). Sent, it is recordable, as a hand's edit is.
+void screenReportRetry (const clap_plugin_factory_t* f)
+{
+    for (bool active : { true, false })
+    {
+        Inner a (f);
+        In none;
+        Out ignored, out;
+        a.block (none, ignored);
+        if (! active) a.deactivate();
+        RCHECK (a.input (MELODEE_SCREEN_PUSH) && a.input (MELODEE_SCREEN_PUSH)); // the cell editor, then SEQ 1's bit 1
+        RCHECK (a.value ("Bits 1") == 108);
+        const clap_id bits = a.id ("Bits 1");
+        out.rejected = bits;
+        const int processBefore = processRequests, flushesBefore = flushRequests;
+        if (active) a.block (none, out);
+        else a.flush (&none, &out);
+        RCHECK (active ? processRequests > processBefore : flushRequests > flushesBefore);
+        out.rejected = CLAP_INVALID_ID;
+        if (active) a.block (none, out);
+        else a.flush (&none, &out);
+        RCHECK (out.heard (bits, 108.0, 0) == 1 && out.of (bits).size() == 1);
+    }
+}
+
+// A page edit the host refused, then a value the host sets itself (its retry refused too): the host's value stands,
+// and the kept page value is never sent after it. A page edit taken after the host's value is the latest, and is sent.
+void screenReportSuperseded (const clap_plugin_factory_t* f)
+{
+    for (bool active : { true, false })
+    {
+        Inner a (f);
+        In none;
+        Out ignored, out;
+        a.block (none, ignored);
+        if (! active) a.deactivate();
+        const clap_id bits = a.id ("Bits 1");
+        auto call = [&] (clap_id id, double value) {
+            In in;
+            if (id != CLAP_INVALID_ID) in.param (0, id, value);
+            if (active) a.block (in, out);
+            else a.flush (&in, &out);
+        };
+        RCHECK (a.input (MELODEE_SCREEN_PUSH) && a.input (MELODEE_SCREEN_PUSH)); // the cell editor, then SEQ 1's bit 1
+        RCHECK (a.value ("Bits 1") == 108);
+        out.rejected = bits;
+        call (CLAP_INVALID_ID, 0); // N: the page's 108 refused
+        call (bits, 5.0);          // N+1: the host sets 5; the page's retry refused again
+        out.rejected = CLAP_INVALID_ID;
+        call (CLAP_INVALID_ID, 0); // N+2: room
+        call (CLAP_INVALID_ID, 0);
+        // What the host hears last for Bits 1: its own 5, unless the plug-in told it something after.
+        const auto told = out.of (bits);
+        const double last = told.empty() ? 5.0 : told.back();
+        RCHECK (last == 5 && a.value ("Bits 1") == 5);
+        // The page again, after the host's value: bit 1 of 5 off, refused once, then sent.
+        RCHECK (a.input (MELODEE_SCREEN_PUSH) && a.value ("Bits 1") == 4);
+        out.rejected = bits;
+        call (CLAP_INVALID_ID, 0);
+        out.rejected = CLAP_INVALID_ID;
+        out.values.clear();
+        call (CLAP_INVALID_ID, 0);
+        call (CLAP_INVALID_ID, 0);
+        RCHECK (out.of (bits) == std::vector<double> { 4 } && out.heard (bits, 4.0, 0) == 1 && a.value ("Bits 1") == 4);
+    }
+}
+
+// A page edit the host refused, retried in the call that has room again and also brings the host's own value for it
+// (a flush, or a block with it at frame 0 or later): the retry goes after the call's own events, so the host's value
+// stands and the page's older one never follows it.
+void pageRetryAfterHostValue (const clap_plugin_factory_t* f)
+{
+    struct Case { bool active; uint32_t at; };
+    for (const Case c : { Case { true, 0 }, Case { true, 50 }, Case { false, 0 } })
+    {
+        Inner a (f);
+        In none, own;
+        Out ignored, out;
+        a.block (none, ignored);
+        if (! c.active) a.deactivate();
+        const clap_id bits = a.id ("Bits 1");
+        RCHECK (a.input (MELODEE_SCREEN_PUSH) && a.input (MELODEE_SCREEN_PUSH)); // the cell editor, then SEQ 1's bit 1
+        RCHECK (a.value ("Bits 1") == 108);
+        out.rejected = bits;
+        if (c.active) a.block (none, out);
+        else a.flush (&none, &out);
+        out.rejected = CLAP_INVALID_ID;
+        out.values.clear();
+        own.param (c.at, bits, 5.0);
+        if (c.active) a.block (own, out);
+        else a.flush (&own, &out);
+        // What the host hears last for Bits 1: its own 5 at frame `at`, unless the plug-in told it something at that
+        // frame or after.
+        double last = 5.0;
+        for (const auto& v : out.values)
+            if (v.id == bits && v.time >= c.at) last = v.value;
+        RCHECK (last == 5 && a.value ("Bits 1") == 5);
+        out.values.clear();
+        if (c.active) a.block (none, out);
+        else a.flush (&none, &out);
+        RCHECK (out.of (bits).empty());
+    }
+}
+
+// A page edit the host refused, then a newer value the engine set itself (Bit Shift) that the host takes before the
+// page's retry has gone: the engine's value stands, and the page's older one never follows it. The host refusing
+// Bits 1 only at a block's first frame (in a flush, once) stands in for the exchange being busy as the call began, so
+// that the page's retry waits while the engine's report goes: a test cannot hold the exchange to the frame.
+void engineSupersedesPageEdit (const clap_plugin_factory_t* f)
+{
+    for (bool active : { true, false })
+    {
+        Inner a (f);
+        In none;
+        Out ignored, out;
+        a.block (none, ignored);
+        if (! active) a.deactivate();
+        const clap_id bits = a.id ("Bits 1"), shift = a.id ("Bit Shift 1");
+        auto call = [&] (bool press) {
+            In in;
+            if (press) in.param (0, shift, 1.0);
+            if (active) a.block (in, out);
+            else a.flush (&in, &out);
+        };
+        RCHECK (a.input (MELODEE_SCREEN_PUSH) && a.input (MELODEE_SCREEN_PUSH)); // the cell editor, then SEQ 1's bit 1
+        RCHECK (a.value ("Bits 1") == 108);
+        out.rejected = bits;
+        call (false); // the page's 108 refused
+        out.rejected = CLAP_INVALID_ID;
+        (active ? out.rejectedAtZero : out.rejectedOnce) = bits;
+        call (true); // Bit Shift: the engine's newer Bits 1
+        out.rejectedAtZero = out.rejectedOnce = CLAP_INVALID_ID;
+        call (false);
+        call (false);
+        const auto told = out.of (bits);
+        RCHECK (a.value ("Bits 1") != 108 && ! told.empty() && told.back() == a.value ("Bits 1"));
+    }
+}
+
+// A release the host refused (and refused again) goes at the start of the next call with room, before that call's own
+// events: a new press of the same button there then gets its own release, and the host hears both (0 at frame 0, 0
+// at the press), never one release for two presses. Refused at that start too, the kept release is not cancelled by
+// the new press's own: it goes at the start of the call after. Each press acts once.
+void releaseBeforeNextPress (const clap_plugin_factory_t* f)
+{
+    for (bool active : { true, false })
+    {
+        Inner a (f);
+        In setup;
+        Out ignored, out;
+        setup.param (0, a.id ("Bits 1"), 1);
+        a.block (setup, ignored);
+        if (! active) a.deactivate();
+        const clap_id button = a.id ("Bit Shift 1");
+        auto call = [&] (bool press) {
+            In in;
+            if (press) in.param (active ? 3 : 0, button, 1.0);
+            if (active) a.block (in, out);
+            else a.flush (&in, &out);
+        };
+        auto releases = [&] {
+            std::vector<uint32_t> at;
+            for (const auto& v : out.values)
+                if (v.id == button)
+                {
+                    RCHECK (v.value == 0 && v.flags == CLAP_EVENT_DONT_RECORD);
+                    at.push_back (v.time);
+                }
+            return at;
+        };
+        out.rejected = button;
+        call (true);  // N: pressed, its release refused
+        call (false); // the retry refused too
+        RCHECK (a.value ("Bits 1") == 2);
+        out.rejected = CLAP_INVALID_ID;
+        out.values.clear();
+        call (true); // N+1: room, and the button pressed again
+        RCHECK ((releases() == (active ? std::vector<uint32_t> { 0, 3 } : std::vector<uint32_t> { 0, 0 })));
+        RCHECK (a.value ("Bits 1") == 4);
+        out.values.clear();
+        call (false);
+        RCHECK (out.of (button).empty() && a.value ("Bits 1") == 4);
+        out.rejected = button;
+        call (true);
+        out.rejected = CLAP_INVALID_ID;
+        (active ? out.rejectedAtZero : out.rejectedOnce) = button;
+        out.values.clear();
+        call (true);
+        out.rejectedAtZero = out.rejectedOnce = CLAP_INVALID_ID;
+        call (false);
+        call (false);
+        RCHECK ((releases() == (active ? std::vector<uint32_t> { 3, 0 } : std::vector<uint32_t> { 0, 0 })));
+        RCHECK (a.value ("Bits 1") == 16);
+    }
+}
+
+bool run (const clap_plugin_entry_t* inner)
+{
+    const auto* f = inner ? static_cast<const clap_plugin_factory_t*> (inner->get_factory (CLAP_PLUGIN_FACTORY_ID)) : nullptr;
+    if (! f)
+    {
+        std::fprintf (stderr, "FAIL: no hdslave_inner_clap_entry in the bundle\n");
+        return false;
+    }
+    buttonReleaseRetry (f);
+    inactiveButtonRelease (f);
+    nullFlushNoLoop (f);
+    engineReportRetry (f);
+    screenReportRetry (f);
+    screenReportSuperseded (f);
+    pageRetryAfterHostValue (f);
+    engineSupersedesPageEdit (f);
+    releaseBeforeNextPress (f);
+    std::printf ("%s  refused reports: %d checks, %d failed\n", failures ? "FAIL" : "PASS", checks, failures);
+    return failures == 0;
+}
+} // namespace reports
 
 bool testOnePlugin (const std::string& clapPath, const std::string& snapDir)
 {
@@ -442,6 +964,13 @@ bool testOnePlugin (const std::string& clapPath, const std::string& snapDir)
     plug->stop_processing (plug);
     plug->deactivate (plug);
     plug->destroy (plug);
+
+#ifdef _WIN32
+    const auto* inner = reinterpret_cast<const clap_plugin_entry_t*> (GetProcAddress (lib, "hdslave_inner_clap_entry"));
+#else
+    const auto* inner = reinterpret_cast<const clap_plugin_entry_t*> (dlsym (lib, "hdslave_inner_clap_entry"));
+#endif
+    const bool reported = reports::run (inner); // the bundle's entry has initialised it
     entry->deinit();
 
 #ifdef _WIN32
@@ -449,7 +978,7 @@ bool testOnePlugin (const std::string& clapPath, const std::string& snapDir)
 #else
     dlclose (lib);
 #endif
-    return true;
+    return reported;
 }
 } // namespace
 
