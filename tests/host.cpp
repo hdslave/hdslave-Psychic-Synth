@@ -107,20 +107,32 @@ struct Events
 };
 
 // What the plug-in sends back: parameter values it changed itself (buttons returning to 0, the sequences' bits and
-// CVs), with the frame (from the render's start) of the block they came in.
+// CVs), with the frame (from the render's start) of the block they came in and their flags. A host whose queue is
+// full refuses them: `rejected` refuses one parameter's values, `refuseAll` everything (neither is recorded).
 struct OutEvents
 {
-    struct Value { clap_id id; double value; uint64_t frame; };
+    struct Value { clap_id id; double value; uint64_t frame; uint32_t flags = 0; };
     std::vector<Value> values;
     uint64_t blockStart = 0;
+    clap_id rejected = CLAP_INVALID_ID;
+    bool refuseAll = false;
+    clap_id rejectedAtZero = CLAP_INVALID_ID; // refused at a call's first frame only
+    clap_id rejectedOnce = CLAP_INVALID_ID;   // its next value refused, the later ones taken
     clap_output_events out { this, [] (const clap_output_events* o, const clap_event_header* h) {
+        auto* self = static_cast<OutEvents*> (o->ctx);
         if (h->space_id == CLAP_CORE_EVENT_SPACE_ID && h->type == CLAP_EVENT_PARAM_VALUE)
         {
-            auto* self = static_cast<OutEvents*> (o->ctx);
             const auto* v = reinterpret_cast<const clap_event_param_value*> (h);
-            self->values.push_back ({ v->param_id, v->value, self->blockStart + h->time });
+            if (self->refuseAll || v->param_id == self->rejected || (v->param_id == self->rejectedAtZero && h->time == 0))
+                return false;
+            if (v->param_id == self->rejectedOnce)
+            {
+                self->rejectedOnce = CLAP_INVALID_ID;
+                return false;
+            }
+            self->values.push_back ({ v->param_id, v->value, self->blockStart + h->time, h->flags });
         }
-        return true;
+        return ! self->refuseAll;
     } };
     std::vector<double> of (clap_id id) const
     {
@@ -2890,6 +2902,456 @@ void testScreenPressSleep()
     }
 }
 
+// Reports a host refuses (0.3.1) -----------------------------------------------------------------------------------
+// hdslaveOS and Melodee take every output event and never flush; a desktop host may refuse one when its queue is
+// full, and may flush an instance that is not active.
+
+// How many times the host heard `id` at `value`, each of them checked for `flags`.
+int heard (const OutEvents& out, clap_id id, double value, uint32_t flags)
+{
+    int n = 0;
+    for (const auto& v : out.values)
+        if (v.id == id && v.value == value)
+        {
+            ++n;
+            CHECK (v.flags == flags);
+        }
+    return n;
+}
+void deactivate (Instance& a)
+{
+    a.plugin->stop_processing (a.plugin);
+    a.plugin->deactivate (a.plugin);
+}
+void reactivate (Instance& a)
+{
+    CHECK (a.plugin->activate (a.plugin, a.rate, 1, 4096));
+    CHECK (a.plugin->start_processing (a.plugin));
+}
+
+// A button's release (its return to 0) the host refuses is kept, the host is asked for a block to send it in, and the
+// next block or flush sends it once: 0, not for recording, as at first. Resending it never presses the button again.
+void testButtonReleaseRetry()
+{
+    enum class First { process, flush, noOutput };
+    for (const char* name : { "Bit Shift 1", "Bit Flip 1" })
+        for (auto first : { First::process, First::flush, First::noOutput })
+            for (bool inBlock : { false, true })
+            {
+                Instance a;
+                a.setup ({ { "Bits 1", 1 } }); // the write head on bit 1: a shift makes 2, a flip 0
+                const auto button = a.id (name);
+                OutEvents out;
+                out.rejected = button;
+                std::vector<float> l, r;
+                const int wakesBefore = wakes;
+                if (first == First::process)
+                    a.render (128, 128, l, r, stopped, [&] (uint64_t, uint32_t, Events& e) { e.param (17, button, 1.0); }, &out);
+                else
+                {
+                    Events press;
+                    press.param (0, button, 1.0);
+                    a.params->flush (a.plugin, &press.in, first == First::noOutput ? nullptr : &out.out);
+                }
+                CHECK (wakes > wakesBefore);
+                const double pressed = a.value ("Bits 1");
+                CHECK (pressed == (std::string (name) == "Bit Shift 1" ? 2 : 0));
+                out.rejected = CLAP_INVALID_ID;
+                out.values.clear();
+                Events none;
+                if (inBlock)
+                    a.render (128, 128, l, r, stopped, {}, &out);
+                else
+                    a.params->flush (a.plugin, &none.in, &out.out);
+                CHECK (heard (out, button, 0.0, CLAP_EVENT_DONT_RECORD) == 1);
+                for (const auto& v : out.values)
+                    if (v.id == button)
+                        CHECK (v.frame == 0); // the start of the block or flush, before its own events
+                a.params->flush (a.plugin, &none.in, &out.out);
+                a.render (256, 128, l, r, stopped, {}, &out);
+                CHECK (heard (out, button, 0.0, CLAP_EVENT_DONT_RECORD) == 1);
+                CHECK (a.value (name) == 0 && a.value ("Bits 1") == pressed);
+            }
+}
+
+// A button pressed through a flush while the instance is inactive acts there, as it always has, and reports itself
+// released. Refused, the release asks for a flush (never a block: there is none) and the next flush sends it, once.
+void testInactiveButtonRelease()
+{
+    for (bool refuse : { false, true })
+    {
+        Instance a;
+        a.setup ({ { "Bits 1", 1 } });
+        const auto button = a.id ("Bit Shift 1");
+        deactivate (a);
+        OutEvents out;
+        if (refuse)
+            out.rejected = button;
+        Events press;
+        press.param (0, button, 1.0);
+        const int flushesBefore = flushes, wakesBefore = wakes;
+        a.params->flush (a.plugin, &press.in, &out.out);
+        CHECK (a.value ("Bits 1") == 2);
+        CHECK (refuse ? flushes > flushesBefore : flushes == flushesBefore);
+        CHECK (wakes == wakesBefore);
+        if (refuse)
+        {
+            out.rejected = CLAP_INVALID_ID;
+            Events none;
+            a.params->flush (a.plugin, &none.in, &out.out);
+        }
+        CHECK (heard (out, button, 0.0, CLAP_EVENT_DONT_RECORD) == 1);
+        reactivate (a);
+        std::vector<float> l, r;
+        a.render (256, 128, l, r, stopped, {}, &out);
+        CHECK (heard (out, button, 0.0, CLAP_EVENT_DONT_RECORD) == 1 && a.value ("Bits 1") == 2);
+    }
+}
+
+// An inactive flush with no output queue keeps what it could not send for a later flush, and asks for no flush from
+// inside it: a host that answered with another such flush would loop. Kept: a release refused in a block, a press made
+// in that flush (it acts, as it always has), a page edit.
+void testNullFlushNoLoop()
+{
+    Instance a;
+    const auto* screen = static_cast<const melodee_screen_t*> (a.plugin->get_extension (a.plugin, MELODEE_SCREEN_CLAP));
+    a.setup ({ { "Bits 1", 1 } });
+    const auto shift = a.id ("Bit Shift 1"), flip = a.id ("Bit Flip 2"), bits = a.id ("Bits 1");
+    OutEvents out;
+    out.rejected = shift;
+    std::vector<float> l, r;
+    a.render (128, 128, l, r, stopped, [&] (uint64_t, uint32_t, Events& e) { e.param (0, shift, 1.0); }, &out);
+    deactivate (a);
+    const melodee_screen_input_t push { MELODEE_SCREEN_PUSH, 1, 0 };
+    CHECK (screen->input (a.plugin, &push) && screen->input (a.plugin, &push)); // the cell editor, then SEQ 1's bit 1
+    CHECK (a.value ("Bits 1") == 3);
+    const double bits2 = a.value ("Bits 2");
+    const int before = flushes;
+    Events press, empty;
+    press.param (0, flip, 1.0);
+    a.params->flush (a.plugin, &press.in, nullptr);
+    const double flipped = a.value ("Bits 2");
+    CHECK (flipped != bits2);
+    a.params->flush (a.plugin, &empty.in, nullptr);
+    a.params->flush (a.plugin, nullptr, nullptr);
+    CHECK (flushes == before);
+    out.rejected = CLAP_INVALID_ID;
+    out.values.clear();
+    a.params->flush (a.plugin, &empty.in, &out.out);
+    CHECK (heard (out, shift, 0.0, CLAP_EVENT_DONT_RECORD) == 1 && heard (out, flip, 0.0, CLAP_EVENT_DONT_RECORD) == 1);
+    CHECK (heard (out, bits, 3.0, 0) == 1 && a.value ("Bits 2") == flipped);
+    reactivate (a);
+}
+
+// A value the engine set itself (Bit Shift's Bits here) that the host refuses is kept, asks to be run (or flushed,
+// inactive), and goes in the next block or flush, not for recording, as at first. The latest wins: two refused shifts
+// send the second alone, once. A value the host sets meanwhile is not echoed back.
+void testEngineReportRetry()
+{
+    for (bool active : { true, false })
+    {
+        Instance a;
+        a.setup ({ { "Bits 1", 1 } });
+        const auto bits = a.id ("Bits 1"), shift = a.id ("Bit Shift 1");
+        if (! active)
+            deactivate (a);
+        std::vector<float> l, r;
+        OutEvents out;
+        auto call = [&] (std::vector<std::pair<clap_id, double>> values) {
+            auto add = [&] (Events& e) {
+                for (auto& [id, v] : values)
+                    e.param (0, id, v);
+            };
+            if (active)
+                a.render (128, 128, l, r, stopped, [&] (uint64_t, uint32_t, Events& e) { add (e); }, &out);
+            else
+            {
+                Events e;
+                add (e);
+                a.params->flush (a.plugin, &e.in, &out.out);
+            }
+        };
+        out.rejected = bits;
+        const int wakesBefore = wakes, flushesBefore = flushes;
+        call ({ { shift, 1.0 } });
+        call ({ { shift, 1.0 } });
+        CHECK (a.value ("Bits 1") == 4);
+        CHECK (active ? wakes > wakesBefore : flushes > flushesBefore);
+        CHECK (active ? flushes == flushesBefore : wakes == wakesBefore);
+        out.rejected = CLAP_INVALID_ID;
+        call ({});
+        CHECK (out.of (bits) == std::vector<double> { 4 } && heard (out, bits, 4.0, CLAP_EVENT_DONT_RECORD) == 1);
+        call ({});
+        CHECK (out.of (bits).size() == 1);
+        // Refused again, then the host sets Bits 1 itself: the host's value stands, and nothing goes back.
+        out.rejected = bits;
+        call ({ { shift, 1.0 } });
+        CHECK (a.value ("Bits 1") == 8);
+        out.rejected = CLAP_INVALID_ID;
+        out.values.clear();
+        call ({ { bits, 5.0 } });
+        call ({});
+        CHECK (out.of (bits).empty() && a.value ("Bits 1") == 5);
+        if (! active)
+            reactivate (a);
+    }
+}
+
+// A value the page set that the host refuses was already kept for the next block or flush. It now also asks to be run
+// (or flushed, inactive), since a host may not run a sleeping instrument otherwise. Sent, it is recordable, as a
+// hand's edit is.
+void testScreenReportRetry()
+{
+    for (bool active : { true, false })
+    {
+        Instance a;
+        const auto* screen = static_cast<const melodee_screen_t*> (a.plugin->get_extension (a.plugin, MELODEE_SCREEN_CLAP));
+        a.setup ({});
+        if (! active)
+            deactivate (a);
+        const melodee_screen_input_t push { MELODEE_SCREEN_PUSH, 1, 0 };
+        CHECK (screen->input (a.plugin, &push) && screen->input (a.plugin, &push)); // the cell editor, then SEQ 1's bit 1
+        CHECK (a.value ("Bits 1") == 108);
+        const auto bits = a.id ("Bits 1");
+        OutEvents out;
+        out.rejected = bits;
+        std::vector<float> l, r;
+        Events none;
+        const int wakesBefore = wakes, flushesBefore = flushes;
+        if (active)
+            a.render (128, 128, l, r, stopped, {}, &out);
+        else
+            a.params->flush (a.plugin, &none.in, &out.out);
+        CHECK (active ? wakes > wakesBefore : flushes > flushesBefore);
+        out.rejected = CLAP_INVALID_ID;
+        if (active)
+            a.render (128, 128, l, r, stopped, {}, &out);
+        else
+            a.params->flush (a.plugin, &none.in, &out.out);
+        CHECK (heard (out, bits, 108.0, 0) == 1 && out.of (bits).size() == 1);
+        if (! active)
+            reactivate (a);
+    }
+}
+
+// A page edit the host refused, then a value the host sets itself (its retry refused too): the host's value stands,
+// and the kept page value is never sent after it. A page edit taken after the host's value is the latest, and is sent.
+void testScreenReportSuperseded()
+{
+    for (bool active : { true, false })
+    {
+        Instance a;
+        const auto* screen = static_cast<const melodee_screen_t*> (a.plugin->get_extension (a.plugin, MELODEE_SCREEN_CLAP));
+        a.setup ({});
+        if (! active)
+            deactivate (a);
+        const auto bits = a.id ("Bits 1");
+        OutEvents out;
+        std::vector<float> l, r;
+        auto call = [&] (std::vector<std::pair<clap_id, double>> values) {
+            auto add = [&] (Events& e) {
+                for (auto& [id, v] : values)
+                    e.param (0, id, v);
+            };
+            if (active)
+                a.render (128, 128, l, r, stopped, [&] (uint64_t, uint32_t, Events& e) { add (e); }, &out);
+            else
+            {
+                Events e;
+                add (e);
+                a.params->flush (a.plugin, &e.in, &out.out);
+            }
+        };
+        const melodee_screen_input_t push { MELODEE_SCREEN_PUSH, 1, 0 };
+        CHECK (screen->input (a.plugin, &push) && screen->input (a.plugin, &push)); // the cell editor, then SEQ 1's bit 1
+        CHECK (a.value ("Bits 1") == 108);
+        out.rejected = bits;
+        call ({});               // N: the page's 108 refused
+        call ({ { bits, 5.0 } }); // N+1: the host sets 5; the page's retry refused again
+        out.rejected = CLAP_INVALID_ID;
+        call ({});               // N+2: room
+        call ({});
+        // What the host hears last for Bits 1: its own 5, unless the plug-in told it something after.
+        const auto told = out.of (bits);
+        const double last = told.empty() ? 5.0 : told.back();
+        CHECK (last == 5 && a.value ("Bits 1") == 5);
+        // The page again, after the host's value: bit 1 of 5 off, refused once, then sent.
+        CHECK (screen->input (a.plugin, &push) && a.value ("Bits 1") == 4);
+        out.rejected = bits;
+        call ({});
+        out.rejected = CLAP_INVALID_ID;
+        out.values.clear();
+        call ({});
+        call ({});
+        CHECK (out.of (bits) == std::vector<double> { 4 } && heard (out, bits, 4.0, 0) == 1 && a.value ("Bits 1") == 4);
+        if (! active)
+            reactivate (a);
+    }
+}
+
+// A page edit the host refused, retried in the call that has room again and also brings the host's own value for it
+// (a flush, or a block with it at frame 0 or later): the retry goes after the call's own events, so the host's value
+// stands and the page's older one never follows it.
+void testPageRetryAfterHostValue()
+{
+    struct Case { bool active; uint32_t at; };
+    for (const Case c : { Case { true, 0 }, Case { true, 50 }, Case { false, 0 } })
+    {
+        Instance a;
+        const auto* screen = static_cast<const melodee_screen_t*> (a.plugin->get_extension (a.plugin, MELODEE_SCREEN_CLAP));
+        a.setup ({});
+        if (! c.active)
+            deactivate (a);
+        const auto bits = a.id ("Bits 1");
+        const melodee_screen_input_t push { MELODEE_SCREEN_PUSH, 1, 0 };
+        CHECK (screen->input (a.plugin, &push) && screen->input (a.plugin, &push)); // the cell editor, then SEQ 1's bit 1
+        CHECK (a.value ("Bits 1") == 108);
+        OutEvents out;
+        out.rejected = bits;
+        std::vector<float> l, r;
+        Events none, own;
+        if (c.active)
+            a.render (128, 128, l, r, stopped, {}, &out);
+        else
+            a.params->flush (a.plugin, &none.in, &out.out);
+        out.rejected = CLAP_INVALID_ID;
+        out.values.clear();
+        if (c.active)
+            a.render (128, 128, l, r, stopped, [&] (uint64_t, uint32_t, Events& e) { e.param (c.at, bits, 5.0); }, &out);
+        else
+        {
+            own.param (0, bits, 5.0);
+            a.params->flush (a.plugin, &own.in, &out.out);
+        }
+        // What the host hears last for Bits 1: its own 5 at frame `at`, unless the plug-in told it something at that
+        // frame or after.
+        double last = 5.0;
+        for (const auto& v : out.values)
+            if (v.id == bits && v.frame >= c.at)
+                last = v.value;
+        CHECK (last == 5 && a.value ("Bits 1") == 5);
+        out.values.clear();
+        if (c.active)
+            a.render (128, 128, l, r, stopped, {}, &out);
+        else
+            a.params->flush (a.plugin, &none.in, &out.out);
+        CHECK (out.of (bits).empty());
+        if (! c.active)
+            reactivate (a);
+    }
+}
+
+// A page edit the host refused, then a newer value the engine set itself (Bit Shift) that the host takes before the
+// page's retry has gone: the engine's value stands, and the page's older one never follows it. The host refusing
+// Bits 1 only at a block's first frame (in a flush, once) stands in for the exchange being busy as the call began, so
+// that the page's retry waits while the engine's report goes: a test cannot hold the exchange to the frame.
+void testEngineSupersedesPageEdit()
+{
+    for (bool active : { true, false })
+    {
+        Instance a;
+        const auto* screen = static_cast<const melodee_screen_t*> (a.plugin->get_extension (a.plugin, MELODEE_SCREEN_CLAP));
+        a.setup ({});
+        if (! active)
+            deactivate (a);
+        const auto bits = a.id ("Bits 1"), shift = a.id ("Bit Shift 1");
+        OutEvents out;
+        std::vector<float> l, r;
+        auto call = [&] (bool press) {
+            if (active)
+                a.render (128, 128, l, r, stopped, [&] (uint64_t, uint32_t, Events& e) { if (press) e.param (0, shift, 1.0); }, &out);
+            else
+            {
+                Events e;
+                if (press)
+                    e.param (0, shift, 1.0);
+                a.params->flush (a.plugin, &e.in, &out.out);
+            }
+        };
+        const melodee_screen_input_t push { MELODEE_SCREEN_PUSH, 1, 0 };
+        CHECK (screen->input (a.plugin, &push) && screen->input (a.plugin, &push)); // the cell editor, then SEQ 1's bit 1
+        CHECK (a.value ("Bits 1") == 108);
+        out.rejected = bits;
+        call (false); // the page's 108 refused
+        out.rejected = CLAP_INVALID_ID;
+        (active ? out.rejectedAtZero : out.rejectedOnce) = bits;
+        call (true); // Bit Shift: the engine's newer Bits 1
+        out.rejectedAtZero = out.rejectedOnce = CLAP_INVALID_ID;
+        call (false);
+        call (false);
+        const auto told = out.of (bits);
+        CHECK (a.value ("Bits 1") != 108 && ! told.empty() && told.back() == a.value ("Bits 1"));
+        if (! active)
+            reactivate (a);
+    }
+}
+
+// A release the host refused (and refused again) goes at the start of the next call with room, before that call's own
+// events: a new press of the same button there then gets its own release, and the host hears both (0 at frame 0, 0
+// at the press), never one release for two presses. Each press acts once.
+void testReleaseBeforeNextPress()
+{
+    for (bool active : { true, false })
+    {
+        Instance a;
+        a.setup ({ { "Bits 1", 1 } });
+        if (! active)
+            deactivate (a);
+        const auto button = a.id ("Bit Shift 1");
+        OutEvents out;
+        std::vector<float> l, r;
+        auto call = [&] (bool press) {
+            if (active)
+                a.render (128, 128, l, r, stopped, [&] (uint64_t, uint32_t, Events& e) { if (press) e.param (3, button, 1.0); }, &out);
+            else
+            {
+                Events e;
+                if (press)
+                    e.param (0, button, 1.0);
+                a.params->flush (a.plugin, &e.in, &out.out);
+            }
+        };
+        out.rejected = button;
+        call (true);  // N: pressed, its release refused
+        call (false); // the retry refused too
+        CHECK (a.value ("Bits 1") == 2);
+        out.rejected = CLAP_INVALID_ID;
+        out.values.clear();
+        call (true); // N+1: room, and the button pressed again
+        std::vector<uint64_t> releases;
+        for (const auto& v : out.values)
+            if (v.id == button)
+            {
+                CHECK (v.value == 0 && v.flags == CLAP_EVENT_DONT_RECORD);
+                releases.push_back (v.frame);
+            }
+        CHECK ((releases == std::vector<uint64_t> (active ? std::vector<uint64_t> { 0, 3 } : std::vector<uint64_t> { 0, 0 })));
+        CHECK (a.value ("Bits 1") == 4);
+        out.values.clear();
+        call (false);
+        CHECK (out.of (button).empty() && a.value ("Bits 1") == 4);
+        // The kept release refused again at the start of the call that brings the next press: that press's own
+        // release goes, and does not cancel the kept one, which goes at the start of the call after.
+        out.rejected = button;
+        call (true);
+        out.rejected = CLAP_INVALID_ID;
+        (active ? out.rejectedAtZero : out.rejectedOnce) = button;
+        out.values.clear();
+        call (true);
+        out.rejectedAtZero = out.rejectedOnce = CLAP_INVALID_ID;
+        call (false);
+        call (false);
+        releases.clear();
+        for (const auto& v : out.values)
+            if (v.id == button)
+                releases.push_back (v.frame);
+        CHECK ((releases == std::vector<uint64_t> (active ? std::vector<uint64_t> { 3, 0 } : std::vector<uint64_t> { 0, 0 })));
+        CHECK (a.value ("Bits 1") == 16);
+        if (! active)
+            reactivate (a);
+    }
+}
+
 void demos (const std::string& folder)
 {
     // The factory presets, 8 s each at 120 BPM: each loaded by its key, written out to listen to.
@@ -2967,6 +3429,15 @@ int main (int argc, char** argv)
     testDrumBanks();
     testScreen();
     testScreenPressSleep();
+    testButtonReleaseRetry();
+    testInactiveButtonRelease();
+    testNullFlushNoLoop();
+    testEngineReportRetry();
+    testScreenReportRetry();
+    testScreenReportSuperseded();
+    testPageRetryAfterHostValue();
+    testEngineSupersedesPageEdit();
+    testReleaseBeforeNextPress();
     testExtremes();
     demos (argv[2]);
     entry->deinit();

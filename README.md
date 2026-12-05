@@ -21,9 +21,10 @@ Built for the Akai MPC Sample running [Melodee](https://github.com/keremimo/melo
 
 Its sequencers lock tightly to the host transport and beat grid. Under **hdslaveOS**, Psychic draws its animated **Contact Sheet** screen comparing saved and live steps side by side with direct per-cell gate and voltage editing.
 
-Version 0.3.0. Not yet run on the MPC: it is checked in Melodee's build image and loads in hdslaveOS's CLAP host
+Version 0.3.1. Not yet run on the MPC: it is checked in Melodee's build image and loads in hdslaveOS's CLAP host
 (`clap_check`), but nobody has played it on the device yet. The 0.3.0 drum map and banks (below) have not been tried
-on the device either.
+on the device either. 0.3.1 changes nothing hdslaveOS can reach (it takes every report and never flushes): a report a
+host refuses is kept and sent later, for desktop hosts.
 
 ## Donate
 
@@ -266,7 +267,7 @@ half-band FIR. Instructions a 128-frame block takes, from `tools/bench.sh` (call
 | Everything busy (Drone, FM, ring, noise, folding moved by EG1 and the Mod VCO, resonance, both sequencers corrupting on their own clocks) | about 86,000 | 1.8 % |
 | The default patch at 1/16 with a little Corrupt | about 84,000 | 1.8 % |
 | The same with two knobs turning all the time (Cutoff and Fold every 16 frames) | about 96,000 | 2.0 % |
-| Stopped | under 800 | 0.02 % |
+| Stopped | about 800 | 0.02 % |
 
 While both envelopes are idle and the VCAs closed, the oscillators and filter are skipped. A knob's change is worked
 out every 8 frames; the envelopes' and Noise Tone's rates (which need `exp` and `pow`) only when those knobs move. The real share on the MPC
@@ -343,6 +344,15 @@ The tests load the plug-in through the CLAP API and check:
 - the reported latency (the decimator's group delay, measured by impulse through it at both inner phases) and
   tail (EG2 ringing to exact zero, endless with Drone), and the host told when Drone or EG2 Decay changes the
   tail — by event, by flush and by a preset load, and not by an unrelated knob or the same value again;
+- reports a host refuses (0.3.1; a desktop host's full queue): a button's release, a value the engine set (Bits after
+  a Bit Shift) and a page edit are kept, ask to be run (a flush while inactive), and go once in the next block or
+  flush, with their flags (a release or an engine value not for recording, a page edit recordable). A kept release
+  goes first, at frame 0, before that call's own events, so a press there gets a release of its own (two presses, two
+  releases, even when the kept one is refused again), and resent it never presses again. Kept values go after the
+  call's events, and the latest wins: a value the host sets, even in that call, is not echoed, nor followed by a page
+  edit it refused before, and neither is a newer value the engine set (a page edit after either is sent). A button
+  pressed in a flush while inactive acts as before and reports its release; a flush with no output queue while
+  inactive keeps what it holds and asks for no flush;
 - Clock 2's triplets against Clock 1, with their meeting accents;
 - routing: Order and Blend (each path the same to the bit where it should be), Fold clean at 0, Noise Tone and Drone;
 - finite, bounded output at 60 random and extreme settings, buttons pressed.
@@ -363,7 +373,7 @@ moves the 23 scenarios that send a key outside 36–51 while Run is on, and no o
 random-0 at three block sizes (key 64), both notes scenarios, three step-pad scenarios (not the Run-off one) and both
 Unquantized keyboard scenarios (keys during their Run-on stretch). A build that logs such keys finds exactly these 23.
 The other 36 match 0.2.6. Four bank scenarios are new. The Run-off one (keys across every bank) renders the same on
-0.2.6 to the bit.
+0.2.6 to the bit. Version 0.3.1 (refused reports kept) leaves all 63 fingerprints as they were.
 
 ## Install
 
