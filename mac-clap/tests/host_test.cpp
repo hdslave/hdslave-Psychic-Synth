@@ -1,4 +1,5 @@
 #include <clap/clap.h>
+#include "state_rescan.h"
 
 #include "../src/melodee_screen.h"
 
@@ -780,6 +781,11 @@ bool testOnePlugin (const std::string& clapPath, const std::string& snapDir)
     }
 
     const auto* desc = factory->get_plugin_descriptor (factory, 0);
+    if (!staterescan::stateLoadRescanCheck (factory, desc->id))
+    {
+        std::fprintf (stderr, "FAIL: %s: the state-load checks above failed\n", desc->id);
+        return false;
+    }
     StrictHostCtx ctx {};
     clap_host_t host { CLAP_VERSION, &ctx, "hdslave-strict-host", "hdslave", "", "1.0.0",
                        hostGetExtension, hostRequestRestart, hostRequestProcess, hostRequestCallback };
