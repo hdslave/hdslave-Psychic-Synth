@@ -68,7 +68,7 @@ clean:
 # and its timer. Nothing above changes with it.
 SP16_CXX ?= arm-linux-gnueabi-g++
 SP16_OPT := -O3 -march=armv7-a -mtune=cortex-a9 -mfpu=neon -mfloat-abi=softfp -ffp-contract=fast -fno-math-errno -fno-trapping-math
-SP16_FLAGS := -DPSYCHIC_SP16 -DPSYCHIC_VERSION='"0.3.1-sp16.1"' -Ithird_party/sp16plugins
+SP16_FLAGS := -DPSYCHIC_SP16 -DPSYCHIC_VERSION='"0.3.1-sp16.2"' -Ithird_party/sp16plugins
 SP16_SOURCES := $(SOURCES) src/screen_sp16.cpp
 SP16_HEADERS := $(HEADERS) $(wildcard third_party/sp16plugins/sixteen/*.h)
 SP16_RUN ?= qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot
@@ -98,8 +98,14 @@ $(OUT)/sp16/fingerprint: tests/fingerprint.cpp tests/fingerprint_scenarios.h Mak
 	@mkdir -p $(@D)
 	$(SP16_CXX) $(SP16_TEST_FLAGS) tests/fingerprint.cpp -static-libstdc++ -static-libgcc -ldl -o $@
 
-sp16-test: sp16 $(OUT)/sp16/sp16 $(OUT)/sp16/host $(OUT)/sp16/fingerprint
+# The inline fmax, fmin, rint and floor of the ARM build (src/engine.h) against libm, built as the plug-in is.
+$(OUT)/sp16/math: tests/sp16-math.cpp src/engine.h src/params.h Makefile
+	@mkdir -p $(@D)
+	$(SP16_CXX) -std=c++17 $(SP16_OPT) $(WARN) -Wno-psabi tests/sp16-math.cpp -static-libstdc++ -static-libgcc -o $@
+
+sp16-test: sp16 $(OUT)/sp16/sp16 $(OUT)/sp16/host $(OUT)/sp16/fingerprint $(OUT)/sp16/math
 	sp16-check-glibc $(OUT)/Psychic-sp16.clap
+	$(SP16_RUN) $(OUT)/sp16/math
 	$(SP16_RUN) $(OUT)/sp16/sp16 $(OUT)/Psychic-sp16.clap $(OUT)/sp16
 	$(SP16_RUN) $(OUT)/sp16/host $(OUT)/Psychic-sp16.clap $(OUT)/sp16
 	$(SP16_RUN) $(OUT)/sp16/fingerprint $(OUT)/Psychic-sp16.clap tests/fingerprint-sp16.txt > $(OUT)/sp16/fingerprint.log

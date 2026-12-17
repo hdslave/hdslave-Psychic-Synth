@@ -27,15 +27,44 @@ namespace psychic
 {
 // --- Fast math ------------------------------------------------------------------------------------------------
 
+#if defined(PSYCHIC_SP16) && defined(__arm__)
+// ARMv7 has no fmaxnm or fminnm: std::fmax, std::fmin, std::rint and std::floor are calls into libm, thousands a block.
+// These give the same bits inline (tests/sp16-math.cpp compares them with libm's). fmaxf and fminf as glibc writes
+// them: x if x >= y (x <= y) or y is a NaN, else y.
+inline float fmaxArm (float x, float y) { return x >= y || y != y ? x : y; }
+inline float fminArm (float x, float y) { return x <= y || y != y ? x : y; }
+// Below 2^21, adding and taking away 2^23 (on the side of x's sign) rounds to an integer in the FPSCR's rounding mode,
+// as glibc's rintf does there; the sign of a zero result is x's. From 2^21 (never reached here: pitch, cutoff and
+// phase stay far below), and for a NaN or an infinity, it is libm's own rintf, whose fdlibm code rounds some values
+// between 2^21 and 2^22 down (2097488.75 to 2097488), so the bits stay libm's everywhere.
+inline float rintArm (float x)
+{
+    constexpr float big = 8388608.0f;
+    if (! (std::fabs (x) < 2097152.0f)) return std::rint (x);
+    const float r = x >= 0.0f ? (x + big) - big : (x - big) + big;
+    return std::copysign (r, x);
+}
+// floor from rintArm, in any rounding mode: an integer within 1 of x, less 1 when it lies above x.
+inline float floorArm (float x)
+{
+    const float r = rintArm (x);
+    return r > x ? r - 1.0f : r;
+}
+// A NaN comes out as `lo`.
+inline float clampf (float x, float lo, float hi) { return fminArm (fmaxArm (x, lo), hi); }
+#else
+inline float rintArm (float x) { return std::rint (x); }
+inline float floorArm (float x) { return std::floor (x); }
 // Two branch-free instructions (fmaxnm, fminnm); a NaN comes out as `lo`.
 inline float clampf (float x, float lo, float hi) { return std::fmin (std::fmax (x, lo), hi); }
+#endif
 
 // 2^x to about 3e-6 relative: the integer part by rounding, so the polynomial only spans [-0.5, 0.5]. For pitch and
 // cutoff, whose octaves the parameter ranges keep within [-40, 40]; envelope rates use exp.
 inline float exp2Fast (float x)
 {
     x = clampf (x, -40.0f, 40.0f); // the documented span, enforced (out-of-span bits would not be a float at all)
-    const float xi = std::rint (x), f = x - xi;
+    const float xi = rintArm (x), f = x - xi;
     const float p = 1.0f + f * (0.69314718f + f * (0.24022651f + f * (0.05550411f + f * (0.00961813f + f * 0.00133336f))));
     const int32_t bits = ((int32_t) xi + 127) << 23;
     float scale;
@@ -55,7 +84,7 @@ inline float tanhFast (float x)
 // polynomial.
 inline float sinTurns (float t)
 {
-    const float r = t - std::rint (t); // [-0.5, 0.5]
+    const float r = t - rintArm (t); // [-0.5, 0.5]
     const float q = std::copysign (0.25f - std::fabs (0.25f - std::fabs (r)), r); // [-0.25, 0.25], the same sine
     const float x = 6.28318531f * q, x2 = x * x;
     return x * (1.0f + x2 * (-0.166666667f + x2 * (0.00833333310f + x2 * (-0.000198408740f + x2 * 2.75255616e-6f))));
@@ -225,7 +254,7 @@ struct Decimator
     const uint16_t mask = scaleMask[mode];
     if (mask == 0)
         return semitones;
-    const float octave = std::floor (semitones / 12.0f);
+    const float octave = floorArm (semitones / 12.0f);
     const float within = semitones - 12.0f * octave; // [0, 12)
     float best = 0.0f, distance = within;            // the root is in every mode
     for (int d = 1; d <= 12; ++d)
@@ -1036,7 +1065,7 @@ private:
         const float f = exp2Fast (smooth[vcoPitch] + e1 * smooth[vcoEg]) * invInner;
         const float dt = clampf (f * (1.0f + smooth[fm] * m), -0.45f, 0.45f);
         float p = vcoPhase + dt;
-        p -= std::floor (p);
+        p -= floorArm (p);
         vcoPhase = p;
         const float sine = sinTurns (p);
         // Noise: a 32-bit xorshift, split into low and high by Noise Tone.
