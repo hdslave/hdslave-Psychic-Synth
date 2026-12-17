@@ -5,6 +5,10 @@
 #include "params.h"
 #include "presets.h"
 #include "screen.h"
+#ifdef PSYCHIC_SP16
+#include "screen_sp16.h"
+#include <sixteen/screen-v1.h>
+#endif
 
 #include <clap/clap.h>
 
@@ -77,12 +81,40 @@ struct Plugin
     uint32_t paintedRevision = 0;
     ScreenFeed feed;
     Screen screen { values, feed };
+#ifdef PSYCHIC_SP16
+    // The SP-16 page (org.sixteen.screen/2 and /1) and the host extensions it uses. open16 and redraw16 let any thread
+    // ask for a render once (askRedraw16); playing16 is the transport, for the orbiting eye.
+    const sixteen_host_screen_t* hostScreen16 = nullptr;
+    const clap_host_remote_controls* hostRemote = nullptr;
+    const clap_host_timer_support* hostTimer = nullptr;
+    const clap_host_state* hostState = nullptr;
+    std::atomic<bool> open16 { false }, redraw16 { false }, playing16 { false };
+    ScreenSp16 screen16 { values, feed, playing16 };
+    clap_id timer16 = CLAP_INVALID_ID, suggested16 = CLAP_INVALID_ID;
+    uint32_t paintedRevision16 = 0;
+    // The gesture the page has queued for the host: begun, not yet ended (main thread, under the exchange).
+    bool gesture16 = false;
+    uint32_t gestureId16 = CLAP_INVALID_ID;
+#endif
     int64_t lastHit[2] { -1, -1 };
     bool audioValuesMoved = false;
 
     // Preserve the order of Save, Recall and individual edits even if several arrive in one block.
     // The exchange protects this queue. The audio side never waits on the main thread.
+#ifdef PSYCHIC_SP16
+    // The SP-16 page also queues a drag's gesture: 1 its begin, 2 its end (the edit names the parameter). They go to the
+    // host in order with the values between them.
+    struct Command
+    {
+        Screen::Edit edit;
+        uint64_t frame;
+        uint8_t gesture;
+        Command() = default;
+        Command (const Screen::Edit& e, uint64_t f, uint8_t g = 0) : edit (e), frame (f), gesture (g) {}
+    };
+#else
     struct Command { Screen::Edit edit; uint64_t frame; };
+#endif
     static constexpr unsigned pageCapacity = 128;
     Command commands[pageCapacity] {};
     unsigned written = 0, taken = 0;
@@ -124,9 +156,28 @@ bool tryLockAudio (Plugin& p)
 }
 void unlock (Plugin& p) { p.exchange.store (false, std::memory_order_release); }
 
+#ifdef PSYCHIC_SP16
+// Any thread, after the change is stored: one request until the next render clears it. The fences make sure that
+// either the render reads the change, or the change sees the flag cleared and asks again.
+void askRedraw16 (Plugin& p)
+{
+    std::atomic_thread_fence (std::memory_order_seq_cst);
+    if (p.hostScreen16 && p.open16.load (std::memory_order_relaxed) && ! p.redraw16.exchange (true, std::memory_order_relaxed))
+        p.hostScreen16->request_redraw (p.host);
+}
+void clearRedraw16 (Plugin& p)
+{
+    p.redraw16.store (false, std::memory_order_relaxed);
+    std::atomic_thread_fence (std::memory_order_seq_cst);
+}
+#endif
+
 void requestPaint (Plugin& p, uint32_t flags = 0)
 {
     if (p.hostScreen && p.hostScreen->redraw) p.hostScreen->redraw (p.host, flags);
+#ifdef PSYCHIC_SP16
+    askRedraw16 (p);
+#endif
 }
 
 // Drone and EG2 Decay are what tailGet reads: a caching host re-reads the tail only when told it changed.
@@ -146,7 +197,9 @@ void sendTail (Plugin& p) // the audio thread (process)
 // Publish clock positions and actual hits once per audio block. The page never reads the engine.
 void publishScreen (Plugin& p)
 {
+#ifndef PSYCHIC_SP16
     if (!p.hostScreen) return;
+#endif
     uint32_t heads = 0;
     bool moved = p.audioValuesMoved;
     p.audioValuesMoved = false;
@@ -373,6 +426,25 @@ void takePageCommands (Plugin& p, const clap_output_events* out, bool allowPress
     {
         const auto& command = p.commands[p.taken % Plugin::pageCapacity];
         const auto& edit = command.edit;
+#ifdef PSYCHIC_SP16
+        if (command.gesture)
+        {
+            // A value the host refused goes again at this call's end (retryPageValues): its gesture's end then waits
+            // for the next call, so the host hears begin, value, end in that order.
+            if (command.gesture == 2 && refused) break;
+            clap_event_param_gesture gesture {};
+            gesture.header = { sizeof (gesture), 0, CLAP_CORE_EVENT_SPACE_ID,
+                               (uint16_t) (command.gesture == 1 ? CLAP_EVENT_PARAM_GESTURE_BEGIN : CLAP_EVENT_PARAM_GESTURE_END), 0 };
+            gesture.param_id = edit.id;
+            if (out == nullptr || ! out->try_push (out, &gesture.header))
+            {
+                refused = true;
+                break;
+            }
+            ++p.taken;
+            continue;
+        }
+#endif
         if (edit.press)
         {
             if (!allowPress) break;
@@ -539,8 +611,18 @@ void loadAll (Plugin& p, const float* values, const float* buffer = nullptr, boo
         p.edits[i] = {};
         p.feed.preview[i].store (ScreenFeed::noEdit, std::memory_order_release);
     }
+#ifdef PSYCHIC_SP16
+    // The page's queued values and presses go; its gestures stay, so the host still hears each begin with its end.
+    unsigned kept = p.taken;
+    for (unsigned n = p.taken; n != p.written; ++n)
+        if (p.commands[n % Plugin::pageCapacity].gesture)
+            p.commands[kept++ % Plugin::pageCapacity] = p.commands[n % Plugin::pageCapacity];
+    p.written = kept;
+    p.pageWaiting.store (p.taken != p.written, std::memory_order_release);
+#else
     p.taken = p.written;
     p.pageWaiting.store (false, std::memory_order_release);
+#endif
     if (buffer != nullptr)
     {
         for (uint32_t i = 0; i < seqStateCount; ++i)
@@ -699,6 +781,16 @@ bool pluginInit (const clap_plugin* plugin)
     p.hostScreen = static_cast<const melodee_screen_host_t*> (p.host->get_extension (p.host, MELODEE_SCREEN_CLAP_HOST));
     p.hostParams = static_cast<const clap_host_params*> (p.host->get_extension (p.host, CLAP_EXT_PARAMS));
     p.hostTail = static_cast<const clap_host_tail*> (p.host->get_extension (p.host, CLAP_EXT_TAIL)); // may be absent
+#ifdef PSYCHIC_SP16
+    auto ext = [&] (const char* id) { return p.host->get_extension (p.host, id); };
+    const auto* screenHost = static_cast<const sixteen_host_screen_t*> (ext (SIXTEEN_EXT_SCREEN_HOST));
+    if (screenHost && screenHost->struct_size >= sizeof (*screenHost) && screenHost->version >= SIXTEEN_SCREEN_VERSION && screenHost->request_redraw)
+        p.hostScreen16 = screenHost;
+    p.hostRemote = static_cast<const clap_host_remote_controls*> (ext (CLAP_EXT_REMOTE_CONTROLS));
+    if (! p.hostRemote) p.hostRemote = static_cast<const clap_host_remote_controls*> (ext (CLAP_EXT_REMOTE_CONTROLS_COMPAT));
+    p.hostTimer = static_cast<const clap_host_timer_support*> (ext (CLAP_EXT_TIMER_SUPPORT));
+    p.hostState = static_cast<const clap_host_state*> (ext (CLAP_EXT_STATE));
+#endif
     (void) padsJson();
     for (uint32_t i = 0; i < paramCount; ++i)
     {
@@ -714,6 +806,10 @@ bool pluginInit (const clap_plugin* plugin)
 void pluginDestroy (const clap_plugin* plugin)
 {
     auto* p = &of (plugin);
+#ifdef PSYCHIC_SP16
+    if (p->timer16 != CLAP_INVALID_ID && p->hostTimer && p->hostTimer->unregister_timer) // a host that never closed the page
+        p->hostTimer->unregister_timer (p->host, p->timer16);
+#endif
     p->~Plugin();
     ::operator delete (p, std::align_val_t (64));
 }
@@ -746,6 +842,10 @@ struct FlushDenormals
     uint64_t saved;
     FlushDenormals() { asm volatile ("mrs %0, fpcr" : "=r"(saved)); asm volatile ("msr fpcr, %0" ::"r"(saved | (1ull << 24))); }
     ~FlushDenormals() { asm volatile ("msr fpcr, %0" ::"r"(saved)); }
+#elif defined(__arm__)
+    uint32_t saved; // FPSCR.FZ (bit 24): the VFP's scalar operations; NEON always flushes
+    FlushDenormals() { asm volatile ("vmrs %0, fpscr" : "=r"(saved)); asm volatile ("vmsr fpscr, %0" ::"r"(saved | (1u << 24))); }
+    ~FlushDenormals() { asm volatile ("vmsr fpscr, %0" ::"r"(saved)); }
 #elif defined(__SSE__)
     unsigned saved;
     FlushDenormals() { saved = __builtin_ia32_stmxcsr(); __builtin_ia32_ldmxcsr (saved | 0x8040); }
@@ -802,6 +902,12 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
         if (setting (in->get (in, i)))
             handle (p, in->get (in, i), process->out_events, last);
 
+#ifdef PSYCHIC_SP16
+    // Whether the song plays, for the SP-16 page's eye (it stops turning with the transport).
+    const bool rolling = process->transport && (process->transport->flags & CLAP_TRANSPORT_IS_PLAYING);
+    if (p.playing16.exchange (rolling, std::memory_order_relaxed) != rolling) askRedraw16 (p);
+#endif
+
     // The host's transport. Without a song position (Melodee always sends one), the sequences count their own from
     // Play, so the first step is the one Play lands on. A tempo past 1000 BPM is taken as 1000 (a step must still be
     // at least a frame or so long).
@@ -811,7 +917,11 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
         const bool placed = (t->flags & CLAP_TRANSPORT_HAS_BEATS_TIMELINE) != 0;
         const double bpm = (t->flags & CLAP_TRANSPORT_HAS_TEMPO) && t->tempo > 0.0 ? std::min (std::max (t->tempo, 1.0), 1000.0) : 120.0;
         const double beats = placed ? (double) t->song_pos_beats / (double) CLAP_BEATTIME_FACTOR : p.engine.ownPosition();
+#ifdef PSYCHIC_SP16
+        p.feed.setTransport (beats, bpm); // either page's eye
+#else
         if (p.hostScreen) p.feed.setTransport (beats, bpm);
+#endif
         p.engine.transport (playing, beats, bpm, frames);
     }
     else
@@ -934,8 +1044,210 @@ uint32_t tailGet (const clap_plugin* plugin)
 }
 const clap_plugin_tail tailExtension { tailGet };
 
+#ifdef PSYCHIC_SP16
+// The SP-16 page ------------------------------------------------------------------------------------------------
+// Every call below is on the host's main thread. The page's edits become commands for the next block or flush, as the
+// MPC page's do; a drag's gesture goes with them, and the host is told the state changed when an edit is finished.
+
+Plugin& of16 (const void* plugin) { return of (static_cast<const clap_plugin*> (plugin)); }
+
+void apply16 (Plugin& p, const Sp16Edits& edits)
+{
+    if (edits.count == 0) return;
+    bool values = false, finished = false;
+    lockMain (p);
+    auto put = [&] (const Screen::Edit& edit, uint8_t gesture) {
+        p.commands[p.written++ % Plugin::pageCapacity] = Plugin::Command (edit, edit.press ? p.audioFrames.load (std::memory_order_relaxed) : 0, gesture);
+        if (! gesture && ! edit.press)
+        {
+            const int i = paramIndex (edit.id);
+            p.feed.preview[i].store (edit.value, std::memory_order_release);
+            ++p.edits[i].queued;
+        }
+    };
+    for (int n = 0; n < edits.count; ++n)
+    {
+        const auto& e = edits.list[n];
+        // Room is kept for a gesture's end, so a full queue drops values but never leaves a gesture open.
+        const unsigned room = Plugin::pageCapacity - (p.written - p.taken);
+        switch (e.kind)
+        {
+            case Sp16Edit::begin:
+                if (! p.gesture16 && room >= 3)
+                {
+                    put ({ e.id, 0.0f, false }, 1);
+                    p.gesture16 = true;
+                    p.gestureId16 = e.id;
+                }
+                break;
+            case Sp16Edit::change:
+                if (p.gesture16 && p.gestureId16 == e.id && room >= 2)
+                {
+                    put ({ e.id, e.value, false }, 0);
+                    values = true;
+                }
+                break;
+            case Sp16Edit::end:
+                if (p.gesture16 && p.gestureId16 == e.id)
+                {
+                    put ({ e.id, 0.0f, false }, 2);
+                    p.gesture16 = false;
+                    finished = true;
+                }
+                break;
+            case Sp16Edit::press:
+                if (room >= (p.gesture16 ? 2u : 1u))
+                {
+                    put ({ e.id, 0.0f, true }, 0);
+                    finished = true;
+                }
+                break;
+        }
+    }
+    p.pageWaiting.store (true, std::memory_order_release);
+    unlock (p);
+    if (values && p.hostParams && p.hostParams->rescan) p.hostParams->rescan (p.host, CLAP_PARAM_RESCAN_VALUES);
+    if (p.hostParams && p.hostParams->request_flush) p.hostParams->request_flush (p.host);
+    if (p.host->request_process) p.host->request_process (p.host);
+    if (finished && p.hostState && p.hostState->mark_dirty) p.hostState->mark_dirty (p.host);
+}
+
+// The encoders follow the page the screen shows.
+void suggest16 (Plugin& p, bool always = false)
+{
+    const clap_id id = ScreenSp16::pageId (p.screen16.page());
+    if ((always || id != p.suggested16) && p.hostRemote && p.hostRemote->suggest_page) p.hostRemote->suggest_page (p.host, id);
+    p.suggested16 = id;
+}
+
+void close16 (const void* plugin)
+{
+    auto& p = of16 (plugin);
+    Sp16Edits edits;
+    p.screen16.close (edits);
+    apply16 (p, edits);
+    if (p.timer16 != CLAP_INVALID_ID && p.hostTimer && p.hostTimer->unregister_timer) p.hostTimer->unregister_timer (p.host, p.timer16);
+    p.timer16 = CLAP_INVALID_ID;
+    p.open16.store (false, std::memory_order_relaxed);
+}
+
+void open16 (const void* plugin, uint16_t width, uint16_t height)
+{
+    auto& p = of16 (plugin);
+    if (p.open16.load (std::memory_order_relaxed)) close16 (plugin);
+    p.screen16.open (width, height);
+    p.paintedRevision16 = p.bufferRevision.load (std::memory_order_acquire) - 1; // the saved print, read at the first render
+    p.redraw16.store (false, std::memory_order_relaxed);
+    p.open16.store (true, std::memory_order_relaxed);
+    // The eye and the flashes animate between the audio side's requests: a timer while the page is open, which asks
+    // for a render only when one of them would move.
+    if (p.hostScreen16 && p.hostTimer && p.hostTimer->register_timer && p.hostTimer->unregister_timer
+        && ! p.hostTimer->register_timer (p.host, 40, &p.timer16))
+        p.timer16 = CLAP_INVALID_ID;
+    suggest16 (p, true);
+}
+
+uint32_t render16 (const void* plugin, const sixteen_screen_surface_t* surface, bool force, sixteen_screen_rect_t* rects, uint32_t maxRects)
+{
+    if (! plugin || ! surface || surface->struct_size < sizeof (*surface) || surface->version < SIXTEEN_SCREEN_VERSION || ! surface->pixels
+        || surface->stride < surface->width)
+        return 0;
+    auto& p = of16 (plugin);
+    clearRedraw16 (p);
+    if (p.paintedRevision16 != p.bufferRevision.load (std::memory_order_acquire))
+    {
+        std::array<float, seqStateCount> saved;
+        lockMain (p);
+        for (uint32_t i = 0; i < seqStateCount; ++i) saved[i] = p.buffer[i].load (std::memory_order_relaxed);
+        const bool full = p.bufferFull.load (std::memory_order_relaxed);
+        p.paintedRevision16 = p.bufferRevision.load (std::memory_order_relaxed);
+        unlock (p);
+        p.screen16.setMemory (saved, full);
+    }
+    return p.screen16.render (surface->pixels, surface->width, surface->height, surface->stride, surface->now_ms, force, rects, maxRects);
+}
+
+bool touch16 (const void* plugin, int32_t phase, int32_t x, int32_t y)
+{
+    auto& p = of16 (plugin);
+    if (! p.open16.load (std::memory_order_relaxed)) return false;
+    Sp16Edits edits;
+    const bool used = p.screen16.touch (phase, x, y, edits);
+    apply16 (p, edits);
+    suggest16 (p);
+    return used;
+}
+
+bool turn16 (const void* plugin, int32_t delta)
+{
+    auto& p = of16 (plugin);
+    if (! p.open16.load (std::memory_order_relaxed)) return false;
+    const bool used = p.screen16.turn (delta);
+    suggest16 (p);
+    return used;
+}
+
+bool push16 (const void* plugin)
+{
+    auto& p = of16 (plugin);
+    if (! p.open16.load (std::memory_order_relaxed)) return false;
+    Sp16Edits edits;
+    const bool used = p.screen16.push (edits);
+    apply16 (p, edits);
+    suggest16 (p);
+    return used;
+}
+
+const sixteen_plugin_screen_t screen16Extension {
+    sizeof (sixteen_plugin_screen_t), SIXTEEN_SCREEN_VERSION,
+    [] (const void*, uint16_t* w, uint16_t* h) {
+        if (! w || ! h) return false;
+        *w = ScreenSp16::width;
+        *h = ScreenSp16::height;
+        return true;
+    },
+    open16, close16, render16, touch16, turn16, push16
+};
+
+// Version 1: a fixed 780 x 285 canvas rendered at the host's frame rate, and the knobs named by the page itself.
+const sixteen_plugin_screen_v1_t screen16V1Extension {
+    [] (const void* plugin) { open16 (plugin, ScreenSp16::width, ScreenSp16::height); },
+    close16,
+    [] (const void* plugin, const sixteen_screen_surface_v1_t* s, bool force) {
+        if (! s || s->width != ScreenSp16::width || s->height != ScreenSp16::height) return false;
+        const sixteen_screen_surface_t surface { sizeof (surface), SIXTEEN_SCREEN_VERSION, s->pixels, s->width, s->height, s->stride, 0, s->now_ms };
+        sixteen_screen_rect_t rect {};
+        return render16 (plugin, &surface, force, &rect, 1) > 0;
+    },
+    touch16, turn16, push16,
+    [] (const void* plugin, uint32_t* ids, char* tab) {
+        if (! plugin || ! ids || ! tab) return false;
+        of16 (plugin).screen16.knobs (ids, tab, SIXTEEN_SCREEN_V1_TAB_NAME_SIZE);
+        return true;
+    }
+};
+
+const clap_plugin_remote_controls remoteControls16 {
+    [] (const clap_plugin*) -> uint32_t { return ScreenSp16::pageCount; },
+    [] (const clap_plugin*, uint32_t index, clap_remote_controls_page_t* page) { return ScreenSp16::remotePage (index, page); }
+};
+
+const clap_plugin_timer_support timer16Extension {
+    [] (const clap_plugin* plugin, clap_id id) {
+        auto& p = of (plugin);
+        if (id == p.timer16 && p.open16.load (std::memory_order_relaxed) && p.screen16.animationDue()) askRedraw16 (p);
+    }
+};
+#endif
+
 const void* pluginExtension (const clap_plugin*, const char* id)
 {
+#ifdef PSYCHIC_SP16
+    if (std::strcmp (id, SIXTEEN_EXT_SCREEN) == 0) return &screen16Extension;
+    if (std::strcmp (id, SIXTEEN_EXT_SCREEN_V1) == 0) return &screen16V1Extension;
+    if (std::strcmp (id, CLAP_EXT_REMOTE_CONTROLS) == 0 || std::strcmp (id, CLAP_EXT_REMOTE_CONTROLS_COMPAT) == 0) return &remoteControls16;
+    if (std::strcmp (id, CLAP_EXT_TIMER_SUPPORT) == 0) return &timer16Extension;
+#endif
     if (std::strcmp (id, MELODEE_SCREEN_CLAP) == 0) return &screenExtension;
     if (std::strcmp (id, CLAP_EXT_PARAMS) == 0) return &paramsExtension;
     if (std::strcmp (id, CLAP_EXT_STATE) == 0) return &stateExtension;

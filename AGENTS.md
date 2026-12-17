@@ -18,6 +18,7 @@ Read `../AGENTS.md`, then `../Workflow/plugins.md` and `../Workflow/host-facts.m
 - `./build.sh` builds the plug-in in a Linux arm64 container (image `melodee-builder`, Colima VM `melodee`). It runs `make all test`: the host tests in `tests/host.cpp` and the sound's fingerprint. Pass make targets to run others.
 - `tools/bench.sh` counts the instructions of a 128-frame block with callgrind. A block is about 4.8 M cycles on one of the MPC's Cortex-A55 cores.
 - Check the build's own exit code: `./build.sh | grep …` hides a failure.
+- **SP-16 edition** (0.3.1-sp16.1): `PSYCHIC_IMAGE=sp16-toolchain:gcc11-egl ./build.sh -j2 sp16-test sp16-preview` builds `build/Psychic-sp16.clap` and runs its tests under qemu-arm (README, "Build for SP-16"). Its code is behind `PSYCHIC_SP16` (`src/screen_sp16.*`, `src/ui/sp16_*.h`); the MPC binary must stay byte-identical, and the SP-16 sound has its own `tests/fingerprint-sp16.txt`. Package with `tools/package-sp16.sh`, count its cost with `tools/bench-sp16.sh`.
 
 ## Rules
 
