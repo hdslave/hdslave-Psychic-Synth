@@ -19,6 +19,9 @@
 #include "params.h"
 
 #include <algorithm>
+#if defined(PSYCHIC_SP16) && defined(__arm__)
+#include <arm_neon.h>
+#endif
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -37,12 +40,16 @@ inline float fminArm (float x, float y) { return x <= y || y != y ? x : y; }
 // as glibc's rintf does there; the sign of a zero result is x's. From 2^21 (never reached here: pitch, cutoff and
 // phase stay far below), and for a NaN or an infinity, it is libm's own rintf, whose fdlibm code rounds some values
 // between 2^21 and 2^22 down (2097488.75 to 2097488), so the bits stay libm's everywhere.
-inline float rintArm (float x)
+inline float rintSmall (float x)
 {
     constexpr float big = 8388608.0f;
-    if (! (std::fabs (x) < 2097152.0f)) return std::rint (x);
     const float r = x >= 0.0f ? (x + big) - big : (x - big) + big;
     return std::copysign (r, x);
+}
+inline float rintArm (float x)
+{
+    if (__builtin_expect (! (std::fabs (x) < 2097152.0f), 0)) return std::rint (x);
+    return rintSmall (x);
 }
 // floor from rintArm, in any rounding mode: an integer within 1 of x, less 1 when it lies above x.
 inline float floorArm (float x)
@@ -50,9 +57,24 @@ inline float floorArm (float x)
     const float r = rintArm (x);
     return r > x ? r - 1.0f : r;
 }
-// A NaN comes out as `lo`.
-inline float clampf (float x, float lo, float hi) { return fminArm (fmaxArm (x, lo), hi); }
+// Branchless VFP clamp: NaN comes out as `lo`; -0.0f at 0.0f keeps its sign as fmin(fmax(x, lo), hi) does.
+inline float clampf (float x, float lo, float hi)
+{
+#if defined(__thumb__)
+    return fminArm (fmaxArm (x, lo), hi);
 #else
+    asm ("vcmp.f32 %0, %1\n\t"
+         "vmrs APSR_nzcv, fpscr\n\t"
+         "vmovlt.f32 %0, %1\n\t"
+         "vcmp.f32 %0, %2\n\t"
+         "vmrs APSR_nzcv, fpscr\n\t"
+         "vmovgt.f32 %0, %2"
+         : "+t" (x) : "t" (lo), "t" (hi) : "cc");
+    return x;
+#endif
+}
+#else
+inline float rintSmall (float x) { return std::rint (x); }
 inline float rintArm (float x) { return std::rint (x); }
 inline float floorArm (float x) { return std::floor (x); }
 // Two branch-free instructions (fmaxnm, fminnm); a NaN comes out as `lo`.
@@ -64,7 +86,7 @@ inline float clampf (float x, float lo, float hi) { return std::fmin (std::fmax 
 inline float exp2Fast (float x)
 {
     x = clampf (x, -40.0f, 40.0f); // the documented span, enforced (out-of-span bits would not be a float at all)
-    const float xi = rintArm (x), f = x - xi;
+    const float xi = rintSmall (x), f = x - xi;
     const float p = 1.0f + f * (0.69314718f + f * (0.24022651f + f * (0.05550411f + f * (0.00961813f + f * 0.00133336f))));
     const int32_t bits = ((int32_t) xi + 127) << 23;
     float scale;
@@ -82,12 +104,36 @@ inline float tanhFast (float x)
 
 // sin(2 pi t) for any t in turns, to about 1e-6: t folded into a quarter turn either side of 0, then an odd
 // polynomial.
+inline float sinPoly (float q)
+{
+    const float x = 6.28318531f * q, x2 = x * x;
+    return x * (1.0f + x2 * (-0.166666667f + x2 * (0.00833333310f + x2 * (-0.000198408740f + x2 * 2.75255616e-6f))));
+}
 inline float sinTurns (float t)
 {
     const float r = t - rintArm (t); // [-0.5, 0.5]
     const float q = std::copysign (0.25f - std::fabs (0.25f - std::fabs (r)), r); // [-0.25, 0.25], the same sine
-    const float x = 6.28318531f * q, x2 = x * x;
-    return x * (1.0f + x2 * (-0.166666667f + x2 * (0.00833333310f + x2 * (-0.000198408740f + x2 * 2.75255616e-6f))));
+    return sinPoly (q);
+}
+// For p already in [0, 1] (round-to-nearest): bit-exact with sinTurns(p) without rintArm.
+inline float sinTurnsUnit (float p)
+{
+#if defined(PSYCHIC_SP16) && defined(__arm__)
+    const float r = p > 0.5f ? p - 1.0f : p;
+    const float q = std::copysign (0.25f - std::fabs (0.25f - std::fabs (r)), r);
+    return sinPoly (q);
+#else
+    return sinTurns (p);
+#endif
+}
+// For t in [0, 0.25]: bit-exact with sinTurns(t).
+inline float sinTurnsQuarter (float t)
+{
+#if defined(PSYCHIC_SP16) && defined(__arm__)
+    return sinPoly (0.25f - (0.25f - t));
+#else
+    return sinTurns (t);
+#endif
 }
 
 // tan(x) for x in [0, 1.2] (the cutoff's angle a sample): a Pade (3,2), under 0.6 % off at the top.
@@ -174,15 +220,19 @@ struct Svf
 {
     float ic1 = 0.0f, ic2 = 0.0f;
 
-    [[gnu::always_inline]] float process (float x, float g, float k, float mode)
+    [[gnu::always_inline]] float processCoeffs (float x, float a1, float a2, float a3, float mode)
     {
-        const float a1 = 1.0f / (1.0f + g * (g + k)), a2 = g * a1, a3 = g * a2;
         const float v3 = x - ic2;
         const float v1 = a1 * ic1 + a2 * v3;
         const float v2 = ic2 + a2 * ic1 + a3 * v3;
         ic1 = 2.0f * v1 - ic1;
         ic2 = 2.0f * v2 - ic2;
         return v2 + mode * (v1 - v2); // LP, BP, or between
+    }
+    [[gnu::always_inline]] float process (float x, float g, float k, float mode)
+    {
+        const float a1 = 1.0f / (1.0f + g * (g + k)), a2 = g * a1, a3 = g * a2;
+        return processCoeffs (x, a1, a2, a3, mode);
     }
 };
 
@@ -228,7 +278,7 @@ struct Decimator
         quiet = 2 * half + 1; // all zeros: silent from the start, so knobs set before Play are in place for it
     }
     bool silent() const { return quiet >= 2 * half + 1; }
-    float push (float a, float b)
+    float push (float a, float b, bool neon = false)
     {
         constexpr int len = 2 * half;
         odd[at] = odd[at + len] = b;
@@ -236,6 +286,24 @@ struct Decimator
         quiet = (a == 0.0f && b == 0.0f) ? std::min (quiet + 1, 2 * half + 1) : 0; // held at silent(): never overflows
         const float* w = odd + at + 1;
         float sum = 0.0f;
+#if defined(PSYCHIC_SP16) && defined(__arm__)
+        if (neon)
+        {
+            auto rev4 = [] (float32x4_t v) {
+                const float32x4_t r = vrev64q_f32 (v);
+                return vextq_f32 (r, r, 2);
+            };
+            float prod[12];
+            vst1q_f32 (prod + 0, vmulq_f32 (vld1q_f32 (coeff + 0), vaddq_f32 (vld1q_f32 (w + half + 0), rev4 (vld1q_f32 (w + 8)))));
+            vst1q_f32 (prod + 4, vmulq_f32 (vld1q_f32 (coeff + 4), vaddq_f32 (vld1q_f32 (w + half + 4), rev4 (vld1q_f32 (w + 4)))));
+            vst1q_f32 (prod + 8, vmulq_f32 (vld1q_f32 (coeff + 8), vaddq_f32 (vld1q_f32 (w + half + 8), rev4 (vld1q_f32 (w + 0)))));
+            for (int i = 0; i < half; ++i)
+                sum += prod[i];
+        }
+        else
+#else
+        (void) neon;
+#endif
         for (int i = 0; i < half; ++i)
             sum += coeff[i] * (w[half + i] + w[half - 1 - i]);
         evenAt = evenAt + 1 == half ? 0 : evenAt + 1;
@@ -309,6 +377,9 @@ public:
             l.play = -1, l.offset = 0, l.held = 0.0f, l.aligned = false, l.hit = false, l.previewAt = ~uint64_t (0), l.previewLevel = 0.0f, l.octaves = 0.0f;
         laneShift[0] = laneShift[1] = cvShift;
         silenced = false;
+#if defined(PSYCHIC_SP16) && defined(__arm__)
+        seqCvDirty = true;
+#endif
         dirty = true;
         retarget();
         for (int i = 0; i < smoothed; ++i)
@@ -333,7 +404,18 @@ public:
                 clocks[1].regridWanted = ! ownClock2(); // Clock 2 on its own grid keeps it
                 break;
             case clock2: clocks[1].regridWanted = true; break;
-            case run: case quantize: updateShift(); break;
+            case run: updateShift(); break;
+            case quantize:
+                updateShift();
+#if defined(PSYCHIC_SP16) && defined(__arm__)
+                seqCvDirty = true;
+#endif
+                break;
+            case cvRange1: case cvRange2:
+#if defined(PSYCHIC_SP16) && defined(__arm__)
+                seqCvDirty = true;
+#endif
+                break;
             case drone: // Drone turned on holds the VCAs open, whatever silence came before (silence())
                 if (v >= 0.5f)
                     silenced = false;
@@ -407,6 +489,9 @@ public:
         }
         transpose = (float) (key - transposeNote);
         updateShift();
+#if defined(PSYCHIC_SP16) && defined(__arm__)
+        seqCvDirty = true;
+#endif
         dirty = true;
         retarget();
         snapSequenced();
@@ -551,9 +636,19 @@ public:
                     }
                     continue;
                 }
+#if defined(PSYCHIC_SP16) && defined(__arm__)
+                const double d = std::min (ahead1, ahead2) - clockSlack;
+                if (d < (double) run)
+                {
+                    uint32_t u = d > 0.0 ? (uint32_t) d : 0u;
+                    if ((double) u < d) ++u;
+                    if (u < run) run = u;
+                }
+#else
                 const double untilStep = std::ceil (std::min (ahead1, ahead2) - clockSlack);
                 if (untilStep < (double) run)
                     run = (uint32_t) untilStep;
+#endif
             }
             sound (left, right, run);
             now += run;
@@ -706,6 +801,9 @@ private:
         if (! ((lanes[lane].bits >> bit) & 1))
             return false;
         l.held = lanes[lane].cv[bit];
+#if defined(PSYCHIC_SP16) && defined(__arm__)
+        seqCvDirty = true;
+#endif
         if (l.octaves != 0.0f) // a pad's bank octave goes with the pad's CV
         {
             l.octaves = 0.0f;
@@ -866,6 +964,9 @@ private:
             l.octaves = octaves;
             laneShift[s] = cvShift + octaves;
         }
+#if defined(PSYCHIC_SP16) && defined(__arm__)
+        seqCvDirty = true;
+#endif
         stepped();
         strikeLevel (velocity);
     }
@@ -916,14 +1017,28 @@ private:
     enum Smoothed { vcoPitch, vcoEg, modPitch, modEg, fm, levelVco, levelRing, levelMod, levelNoise, noiseLowShare, noiseHighShare,
                     foldAt, biasAt, vcwEg, modFoldAt, cut, damping, vcfEg, modCut, mode, blendAt, gain, smoothed };
 
+#if defined(PSYCHIC_SP16) && defined(__arm__)
+    [[gnu::noinline]] void retarget()
+#else
     void retarget()
+#endif
     {
         using namespace ParamId;
         // Run off, Unquantized (0.2.1): the keyboard transposes the CV too, so the pads play notes in every mode.
         // laneShift (cvShift and a pad's bank) is kept current by set(), note(), preview() and moveOn() (cold), not
         // worked out here: the arithmetic added to this function cost a fifth more instructions a block, wherever it
         // was put.
+#if defined(PSYCHIC_SP16) && defined(__arm__)
+        if (seqCvDirty)
+        {
+            cachedSeqCv[0] = seqCv (0);
+            cachedSeqCv[1] = seqCv (1);
+            seqCvDirty = false;
+        }
+        const float seq1 = cachedSeqCv[0] + laneShift[0], seq2 = cachedSeqCv[1] + laneShift[1];
+#else
         const float seq1 = seqCv (0) + laneShift[0], seq2 = seqCv (1) + laneShift[1];
+#endif
         target[vcoPitch] = std::log2 (vcoLowHz) + knob[vcoFreq] * vcoOctaves + seq1 * seqAmtScale (knob[vcoSeq1Amt]);
         target[vcoEg] = knob[vcoEg1Amt] * egPitchOctaves;
         target[modPitch] = std::log2 (modLowHz) + knob[modFreq] * modOctaves + seq2 * seqAmtScale (knob[modSeq2Amt]);
@@ -971,6 +1086,109 @@ private:
 
     void sound (float* left, float* right, uint32_t frames)
     {
+#if defined(PSYCHIC_SP16) && defined(__arm__)
+        uint32_t i = 0;
+        while (i < frames)
+        {
+            if (eg1.idle() && eg2.idle() && decimator.silent())
+            {
+                if (dirty)
+                    retarget();
+                for (int k = 0; k < smoothed; ++k)
+                    smooth[k] = target[k];
+                moving = false;
+                if (! open())
+                {
+                    std::memset (left + i, 0, sizeof (float) * (frames - i));
+                    if (right)
+                    {
+                        if (i > 0) std::memcpy (right, left, sizeof (float) * i);
+                        std::memset (right + i, 0, sizeof (float) * (frames - i));
+                    }
+                    tick += frames - i;
+                    return;
+                }
+            }
+            if ((tick & 7) == 0)
+            {
+                if (dirty)
+                    retarget();
+                if (moving)
+                {
+                    float far = 0.0f;
+                    for (int k = 0; k < smoothed; ++k)
+                    {
+                        smooth[k] += (target[k] - smooth[k]) * 0.25f;
+                        far = std::max (far, std::fabs (target[k] - smooth[k]));
+                    }
+                    if (far < 1.0e-5f)
+                    {
+                        for (int k = 0; k < smoothed; ++k)
+                            smooth[k] = target[k];
+                        moving = false;
+                    }
+                }
+            }
+            const uint32_t chunk = std::min (frames - i, 8u - (tick & 7u));
+            tick += chunk;
+            if (eg2.idle() && ! open() && decimator.silent())
+            {
+                if (! eg1.idle())
+                    for (uint32_t k = 0; k < chunk; ++k)
+                        eg1.next(), eg1.next();
+                std::memset (left + i, 0, sizeof (float) * chunk);
+                i += chunk;
+                continue;
+            }
+            const bool eg1Off = eg1.idle();
+            const bool modMod = ! eg1Off && smooth[modEg] != 0.0f;
+            const float fixedDtMod = modMod ? 0.0f : clampf (exp2Fast (smooth[modPitch]) * invInner, 1.0e-9f, 0.45f);
+            const bool vcoMod = ! eg1Off && smooth[vcoEg] != 0.0f;
+            const float fixedF = vcoMod ? 0.0f : exp2Fast (smooth[vcoPitch]) * invInner;
+            const bool vcfMod = (! eg1Off && smooth[vcfEg] != 0.0f) || smooth[modCut] != 0.0f;
+            float a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            if (! vcfMod)
+            {
+                const float hz = exp2Fast (smooth[cut]);
+                const float g = tanPade (clampf ((float) M_PI * hz * invInner, 0.0005f, 1.2f));
+                a1 = 1.0f / (1.0f + g * (g + smooth[damping]));
+                a2 = g * a1;
+                a3 = g * a2;
+            }
+            uint32_t fpscr;
+            asm ("vmrs %0, fpscr" : "=r" (fpscr));
+            const bool neonOk = (fpscr & (7u << 22)) == (1u << 24);
+            for (uint32_t k = 0; k < chunk; ++k)
+            {
+                if (eg2.idle() && ! open() && decimator.silent())
+                {
+                    eg1.next(), eg1.next();
+                    left[i + k] = 0.0f;
+                    continue;
+                }
+                float a = 0.0f, b = 0.0f;
+                int sub = 2;
+                asm ("" : "+r" (sub));
+                do
+                {
+                    a = b;
+                    b = voice (modMod, fixedDtMod, vcoMod, fixedF, vcfMod, a1, a2, a3);
+                } while (--sub);
+                left[i + k] = tanhFast (decimator.push (a, b, neonOk)) * 0.98f;
+            }
+            i += chunk;
+        }
+        if (eg1.idle() && eg2.idle() && decimator.silent())
+        {
+            if (dirty)
+                retarget();
+            for (int k = 0; k < smoothed; ++k)
+                smooth[k] = target[k];
+            moving = false;
+        }
+        if (right)
+            std::memcpy (right, left, sizeof (float) * frames);
+#else
         uint32_t i = 0;
         while (i < frames)
         {
@@ -1023,7 +1241,18 @@ private:
             }
             else
             {
+#if defined(PSYCHIC_SP16) && defined(__arm__)
+                float a = 0.0f, b = 0.0f;
+                int sub = 2;
+                asm ("" : "+r" (sub));
+                do
+                {
+                    a = b;
+                    b = voice();
+                } while (--sub);
+#else
                 const float a = voice(), b = voice();
+#endif
                 // A soft ceiling, so a hot patch rounds off instead of clipping.
                 y = tanhFast (decimator.push (a, b)) * 0.98f;
             }
@@ -1032,6 +1261,7 @@ private:
                 right[i] = y;
             ++i;
         }
+#endif
     }
 
     // The wavefolder: Bias offsets the signal, then a sine folds it. Gently turned (gain below a quarter turn) it is
@@ -1041,7 +1271,7 @@ private:
         const float k = std::max (foldShare * foldMax, 1.0e-4f);
         const float u = x + smooth[biasAt];
         const float folded = sinTurns (k * u * (1.0f / 6.28318531f));
-        const float scale = k < 1.57079633f ? 1.0f / sinTurns (k * (1.0f / 6.28318531f)) : 1.0f;
+        const float scale = k < 1.57079633f ? 1.0f / sinTurnsQuarter (k * (1.0f / 6.28318531f)) : 1.0f;
         const float y = folded * scale;
         // The DC Bias leaves is blocked (8 Hz), as the circuit's coupling does.
         dcOut = y - dcIn + dcPole * dcOut;
@@ -1049,7 +1279,8 @@ private:
         return dcOut;
     }
 
-    [[gnu::always_inline]] float voice()
+    [[gnu::always_inline]] float voice (bool modMod = true, float fixedDtMod = 0.0f, bool vcoMod = true, float fixedF = 0.0f,
+                                        bool vcfMod = true, float fixedA1 = 0.0f, float fixedA2 = 0.0f, float fixedA3 = 0.0f)
     {
         const float e1 = eg1.next();
         if (eg2.idle() && ! open())
@@ -1057,17 +1288,22 @@ private:
         const float e2 = eg2.next();
         const float vca = open() ? 1.0f : e2;
         // The Mod VCO first (it modulates the VCO): its pitch from the knob, SEQ 2 and EG1.
-        const float dtMod = clampf (exp2Fast (smooth[modPitch] + e1 * smooth[modEg]) * invInner, 1.0e-9f, 0.45f);
+        const float dtMod = modMod ? clampf (exp2Fast (smooth[modPitch] + e1 * smooth[modEg]) * invInner, 1.0e-9f, 0.45f) : fixedDtMod;
         const float tri = mod.step (dtMod);
         const float m = Triangle::shape (mod.phase); // where it is now, for FM and the patched routings
         // The VCO: a sine, its frequency swung through zero by the Mod VCO (it runs backwards for a moment), so its
         // centre stays where the knob, SEQ 1 and EG1 put it.
-        const float f = exp2Fast (smooth[vcoPitch] + e1 * smooth[vcoEg]) * invInner;
+        const float f = vcoMod ? exp2Fast (smooth[vcoPitch] + e1 * smooth[vcoEg]) * invInner : fixedF;
         const float dt = clampf (f * (1.0f + smooth[fm] * m), -0.45f, 0.45f);
         float p = vcoPhase + dt;
+#if defined(PSYCHIC_SP16) && defined(__arm__)
+        if (p < 0.0f) p += 1.0f;
+        else if (p >= 1.0f) p -= 1.0f;
+#else
         p -= floorArm (p);
+#endif
         vcoPhase = p;
-        const float sine = sinTurns (p);
+        const float sine = sinTurnsUnit (p);
         // Noise: a 32-bit xorshift, split into low and high by Noise Tone.
         noise ^= noise << 13, noise ^= noise >> 17, noise ^= noise << 5;
         const float white = (float) (int32_t) noise * (1.0f / 2147483648.0f);
@@ -1077,6 +1313,24 @@ private:
         const float mix = tanhFast (smooth[levelVco] * sine + smooth[levelRing] * sine * tri + smooth[levelMod] * tri + smooth[levelNoise] * n);
         // The VCW and VCF, each with its modulation, in the Order set.
         const float foldShare = clampf (smooth[foldAt] + e1 * smooth[vcwEg] + m * smooth[modFoldAt], 0.0f, 1.0f);
+#if defined(PSYCHIC_SP16) && defined(__arm__)
+        float a1 = fixedA1, a2 = fixedA2, a3 = fixedA3;
+        if (vcfMod)
+        {
+            const float hz = exp2Fast (smooth[cut] + e1 * smooth[vcfEg] + m * smooth[modCut]);
+            const float g = tanPade (clampf ((float) M_PI * hz * invInner, 0.0005f, 1.2f));
+            a1 = 1.0f / (1.0f + g * (g + smooth[damping]));
+            a2 = g * a1;
+            a3 = g * a2;
+        }
+        float wavefolded = mix, filtered = 0.0f;
+        if (order == 2)
+            filtered = svf.processCoeffs (mix, a1, a2, a3, smooth[mode]);
+        wavefolded = vcw (order == 2 ? filtered : mix, foldShare);
+        if (order != 2)
+            filtered = svf.processCoeffs (order == 1 ? wavefolded : mix, a1, a2, a3, smooth[mode]);
+#else
+        (void) modMod; (void) fixedDtMod; (void) vcoMod; (void) fixedF; (void) vcfMod; (void) fixedA1; (void) fixedA2; (void) fixedA3;
         const float hz = exp2Fast (smooth[cut] + e1 * smooth[vcfEg] + m * smooth[modCut]);
         const float g = tanPade (clampf ((float) M_PI * hz * invInner, 0.0005f, 1.2f));
         float wavefolded, filtered;
@@ -1095,6 +1349,7 @@ private:
             wavefolded = vcw (mix, foldShare);
             filtered = svf.process (mix, g, smooth[damping], smooth[mode]);
         }
+#endif
         // The two VCAs (EG2, or open with Drone), Blend between them, and Volume.
         // (Each end exactly its own path.)
         return ((1.0f - smooth[blendAt]) * wavefolded + smooth[blendAt] * filtered) * vca * smooth[gain] * 1.3f;
@@ -1113,6 +1368,10 @@ private:
     int order = 0;
     bool droning = false, chained = false, silenced = false; // silenced: the host's silence holds until a strike
     bool playing = false, dirty = true, moving = false;
+#if defined(PSYCHIC_SP16) && defined(__arm__)
+    float cachedSeqCv[2] {};
+    bool seqCvDirty = true;
+#endif
     Lane lanes[2];
     Clock clocks[2];
     uint64_t dice = 0x853c49e6748fea9bull;

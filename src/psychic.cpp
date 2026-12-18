@@ -431,7 +431,8 @@ void takePageCommands (Plugin& p, const clap_output_events* out, bool allowPress
         {
             // A value the host refused goes again at this call's end (retryPageValues): its gesture's end then waits
             // for the next call, so the host hears begin, value, end in that order.
-            if (command.gesture == 2 && refused) break;
+            const int gestureIndex = paramIndex (edit.id);
+            if (command.gesture == 2 && (refused || (gestureIndex >= 0 && p.edits[gestureIndex].tell))) break;
             clap_event_param_gesture gesture {};
             gesture.header = { sizeof (gesture), 0, CLAP_CORE_EVENT_SPACE_ID,
                                (uint16_t) (command.gesture == 1 ? CLAP_EVENT_PARAM_GESTURE_BEGIN : CLAP_EVENT_PARAM_GESTURE_END), 0 };
@@ -499,21 +500,57 @@ void retryPageValues (Plugin& p, const clap_output_events* out, uint32_t time)
         if (pending.tell) pending.tell = !pushValue (out, time, paramTable[i].id, pending.tellValue, 0);
         refused |= pending.tell;
     }
+    const bool more = p.taken != p.written && ! p.commands[p.taken % Plugin::pageCapacity].edit.press;
     p.pageWaiting.store (p.taken != p.written || refused, std::memory_order_release);
     unlock (p);
-    if (refused)
+    if (refused || more)
         askToReport (p, out);
+}
+
+void syncMainLoad (Plugin& p, uint32_t& since)
+{
+    if (! tryLockAudio (p))
+    {
+        since = p.loads.load (std::memory_order_acquire);
+        return;
+    }
+    since = p.loads.load (std::memory_order_relaxed);
+    const bool applyValues = p.mainChanged.exchange (false, std::memory_order_relaxed);
+    const bool applyBuffer = p.bufferLoaded.exchange (false, std::memory_order_relaxed);
+    float values[paramCount];
+    float buffer[seqStateCount];
+    bool full = false;
+    if (applyValues)
+        for (uint32_t i = 0; i < paramCount; ++i)
+            values[i] = p.values[i].load (std::memory_order_relaxed);
+    if (applyBuffer)
+    {
+        for (uint32_t i = 0; i < seqStateCount; ++i)
+            buffer[i] = p.buffer[i].load (std::memory_order_relaxed);
+        full = p.bufferFull.load (std::memory_order_relaxed);
+    }
+    unlock (p);
+    if (applyValues)
+    {
+        for (uint32_t i = 0; i < paramCount; ++i)
+            if (paramTable[i].kind != Kind::button)
+                p.engine.set (paramTable[i].id, values[i]);
+        p.engine.settle();
+    }
+    if (applyBuffer)
+        p.engine.setBuffer (full, buffer);
 }
 
 // What the engine changed itself (Bit Flip, Bit Shift, Corrupt, Recall), as the parameters' values the host hears at
 // `time` (one it refuses is kept: report), and a buffer Save wrote. If the main thread has the exchange, they wait for
 // a later block (the engine keeps them). If it loaded values since `since` (the loads count when the block began),
-// those stand: the engine's changes are dropped, and the next block gives the engine the loaded values again.
+// or a load has not yet been applied to the engine, those stand: the engine's changes are dropped, and the next block
+// gives the engine the loaded values again.
 void publish (Plugin& p, const clap_output_events* out, uint32_t time, uint32_t since)
 {
     if (! tryLockAudio (p))
         return;
-    const bool loaded = p.loads.load (std::memory_order_relaxed) != since;
+    const bool loaded = p.loads.load (std::memory_order_relaxed) != since || p.mainChanged.load (std::memory_order_relaxed);
     uint32_t id = 0;
     float value = 0.0f;
     while (p.engine.takeChange (id, value))
@@ -545,7 +582,8 @@ void publish (Plugin& p, const clap_output_events* out, uint32_t time, uint32_t 
 void paramsFlush (const clap_plugin* plugin, const clap_input_events* in, const clap_output_events* out)
 {
     auto& p = of (plugin);
-    const uint32_t since = p.loads.load (std::memory_order_acquire);
+    uint32_t since = 0;
+    syncMainLoad (p, since);
     resendReports (p, out, 0, true);
     takePageCommands (p, out, false);
     const uint32_t count = in ? in->size (in) : 0;
@@ -629,10 +667,10 @@ void loadAll (Plugin& p, const float* values, const float* buffer = nullptr, boo
             p.buffer[i].store (buffer[i], std::memory_order_relaxed);
         p.bufferFull.store (full, std::memory_order_relaxed);
         p.bufferRevision.fetch_add (1, std::memory_order_release);
-        p.bufferLoaded.store (true, std::memory_order_release);
+        p.bufferLoaded.store (p.active, std::memory_order_release);
     }
     p.loads.fetch_add (1, std::memory_order_release);
-    p.mainChanged.store (true, std::memory_order_release);
+    p.mainChanged.store (p.active, std::memory_order_release);
     unlock (p);
     if (p.active && p.host->request_process != nullptr)
         p.host->request_process (p.host);
@@ -825,13 +863,37 @@ bool pluginActivate (const clap_plugin* plugin, double rate, uint32_t, uint32_t)
     return true;
 }
 
-void pluginDeactivate (const clap_plugin* plugin) { of (plugin).active = false; }
+#ifdef PSYCHIC_SP16
+void clearPlaying16 (Plugin& p)
+{
+    if (p.playing16.exchange (false, std::memory_order_relaxed)) askRedraw16 (p);
+}
+#endif
+
+void pluginDeactivate (const clap_plugin* plugin)
+{
+    auto& p = of (plugin);
+    p.active = false;
+#ifdef PSYCHIC_SP16
+    clearPlaying16 (p);
+#endif
+}
 bool pluginStart (const clap_plugin*) { return true; }
-void pluginStop (const clap_plugin*) {}
+void pluginStop (const clap_plugin* plugin)
+{
+#ifdef PSYCHIC_SP16
+    clearPlaying16 (of (plugin));
+#else
+    (void) plugin;
+#endif
+}
 void pluginReset (const clap_plugin* plugin)
 {
     auto& p = of (plugin);
     p.engine.reset();
+#ifdef PSYCHIC_SP16
+    clearPlaying16 (p);
+#endif
     publishScreen (p);
 }
 
@@ -840,12 +902,12 @@ struct FlushDenormals
 {
 #if defined(__aarch64__)
     uint64_t saved;
-    FlushDenormals() { asm volatile ("mrs %0, fpcr" : "=r"(saved)); asm volatile ("msr fpcr, %0" ::"r"(saved | (1ull << 24))); }
-    ~FlushDenormals() { asm volatile ("msr fpcr, %0" ::"r"(saved)); }
+    FlushDenormals() { asm volatile ("mrs %0, fpcr" : "=r"(saved) :: "memory"); asm volatile ("msr fpcr, %0" :: "r"(saved | (1ull << 24)) : "memory"); }
+    ~FlushDenormals() { asm volatile ("msr fpcr, %0" :: "r"(saved) : "memory"); }
 #elif defined(__arm__)
     uint32_t saved; // FPSCR.FZ (bit 24): the VFP's scalar operations; NEON always flushes
-    FlushDenormals() { asm volatile ("vmrs %0, fpscr" : "=r"(saved)); asm volatile ("vmsr fpscr, %0" ::"r"(saved | (1u << 24))); }
-    ~FlushDenormals() { asm volatile ("vmsr fpscr, %0" ::"r"(saved)); }
+    FlushDenormals() { asm volatile ("vmrs %0, fpscr" : "=r"(saved) :: "memory"); asm volatile ("vmsr fpscr, %0" :: "r"(saved | (1u << 24)) : "memory"); }
+    ~FlushDenormals() { asm volatile ("vmsr fpscr, %0" :: "r"(saved) : "memory"); }
 #elif defined(__SSE__)
     unsigned saved;
     FlushDenormals() { saved = __builtin_ia32_stmxcsr(); __builtin_ia32_ldmxcsr (saved | 0x8040); }
@@ -857,29 +919,19 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
 {
     auto& p = of (plugin);
     FlushDenormals flush;
-    const uint32_t frames = process->frames_count;
-    if (process->audio_outputs_count < 1 || process->audio_outputs[0].channel_count < 1)
+    if (process == nullptr || process->audio_outputs_count < 1 || process->audio_outputs == nullptr
+        || process->audio_outputs[0].channel_count < 1 || process->audio_outputs[0].data32 == nullptr
+        || process->audio_outputs[0].data32[0] == nullptr)
         return CLAP_PROCESS_ERROR;
+    const uint32_t frames = process->frames_count;
+    process->audio_outputs[0].constant_mask = 0;
     float* left = process->audio_outputs[0].data32[0];
     float* right = process->audio_outputs[0].channel_count > 1 ? process->audio_outputs[0].data32[1] : nullptr;
 
     // What the main thread loaded (a state or a preset, while playing): the engine takes each value it does not
     // have, and the glides settle on them at once (a load is not a hand turning a knob).
-    const uint32_t since = p.loads.load (std::memory_order_acquire);
-    if (p.mainChanged.exchange (false, std::memory_order_acquire))
-    {
-        for (uint32_t i = 0; i < paramCount; ++i)
-            if (paramTable[i].kind != Kind::button)
-                p.engine.set (paramTable[i].id, p.values[i].load (std::memory_order_relaxed));
-        p.engine.settle();
-    }
-    if (p.bufferLoaded.exchange (false, std::memory_order_acquire))
-    {
-        float values[seqStateCount];
-        for (uint32_t i = 0; i < seqStateCount; ++i)
-            values[i] = p.buffer[i].load (std::memory_order_relaxed);
-        p.engine.setBuffer (p.bufferFull.load (std::memory_order_relaxed), values);
-    }
+    uint32_t since = 0;
+    syncMainLoad (p, since);
 
     // Releases the host refused before go at frame 0, before the block's own events (a press there has its own). Here
     // and at the block's end, each is called only when something waits: a block where nothing does pays a test each.
@@ -918,7 +970,12 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
         const double bpm = (t->flags & CLAP_TRANSPORT_HAS_TEMPO) && t->tempo > 0.0 ? std::min (std::max (t->tempo, 1.0), 1000.0) : 120.0;
         const double beats = placed ? (double) t->song_pos_beats / (double) CLAP_BEATTIME_FACTOR : p.engine.ownPosition();
 #ifdef PSYCHIC_SP16
+#if defined(__arm__)
+        if (playing && (p.open16.load (std::memory_order_relaxed) || p.hostScreen))
+            p.feed.setTransport (beats, bpm); // either page's eye
+#else
         p.feed.setTransport (beats, bpm); // either page's eye
+#endif
 #else
         if (p.hostScreen) p.feed.setTransport (beats, bpm);
 #endif
@@ -1172,9 +1229,11 @@ bool touch16 (const void* plugin, int32_t phase, int32_t x, int32_t y)
     auto& p = of16 (plugin);
     if (! p.open16.load (std::memory_order_relaxed)) return false;
     Sp16Edits edits;
+    const bool wasDragging = p.screen16.dragging();
     const bool used = p.screen16.touch (phase, x, y, edits);
     apply16 (p, edits);
     suggest16 (p);
+    if (! used && wasDragging && ! p.screen16.dragging()) askRedraw16 (p);
     return used;
 }
 
@@ -1182,8 +1241,12 @@ bool turn16 (const void* plugin, int32_t delta)
 {
     auto& p = of16 (plugin);
     if (! p.open16.load (std::memory_order_relaxed)) return false;
-    const bool used = p.screen16.turn (delta);
+    Sp16Edits edits;
+    const bool wasDragging = p.screen16.dragging();
+    const bool used = p.screen16.turn (delta, edits);
+    apply16 (p, edits);
     suggest16 (p);
+    if (! used && wasDragging && ! p.screen16.dragging()) askRedraw16 (p);
     return used;
 }
 

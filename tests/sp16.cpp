@@ -356,7 +356,7 @@ void testDescriptorAndExtensions()
     CHECK (factory->get_plugin_count (factory) == 1);
     const auto* d = factory->get_plugin_descriptor (factory, 0);
     CHECK (d && std::strcmp (d->id, "com.hdslave.psychic") == 0);
-    CHECK (d && std::strcmp (d->version, "0.3.1-sp16.2") == 0);
+    CHECK (d && std::strcmp (d->version, "0.3.2-sp16.1") == 0);
     Inst i;
     CHECK (i.screen->struct_size >= sizeof (sixteen_plugin_screen_t) && i.screen->version == SIXTEEN_SCREEN_VERSION);
     CHECK (i.p->get_extension (i.p, CLAP_EXT_REMOTE_CONTROLS_COMPAT) == i.remote);
@@ -1057,6 +1057,162 @@ void testVersion1()
     CHECK (hostLog.timers.empty());
 }
 
+void testBugRegressions()
+{
+    // Bug 1.5: playing16 cleared on reset, stop_processing, and deactivate.
+    {
+        resetLog();
+        Inst i;
+        i.open();
+        const clap_id timerId = hostLog.timers.begin()->first;
+        Surface stoppedCanvas, s;
+        std::vector<sixteen_screen_rect_t> rects;
+        i.block (false, 64);
+        CHECK (i.render (stoppedCanvas, true, rects, 16, 1000) == 1);
+        CHECK (i.render (s, true, rects, 16, 1000) == 1);
+
+        // reset()
+        for (int n = 0; n < 20; ++n) i.block (true, 256);
+        CHECK (i.render (s, false, rects, 16, 1100) > 0);
+        hostLog.redraws = 0;
+        i.p->reset (i.p);
+        CHECK (hostLog.redraws == 1);
+        i.render (s, false, rects, 16, 1500);
+        CHECK (s.sameCanvas (stoppedCanvas));
+        usleep (120 * 1000);
+        hostLog.redraws = 0;
+        i.timer->on_timer (i.p, timerId);
+        CHECK (hostLog.redraws == 0);
+
+        // stop_processing()
+        for (int n = 0; n < 20; ++n) i.block (true, 256);
+        CHECK (i.render (s, false, rects, 16, 1600) > 0);
+        hostLog.redraws = 0;
+        i.p->stop_processing (i.p);
+        CHECK (hostLog.redraws == 1);
+        usleep (120 * 1000);
+        hostLog.redraws = 0;
+        i.timer->on_timer (i.p, timerId);
+        CHECK (hostLog.redraws == 0);
+        CHECK (i.p->start_processing (i.p));
+
+        // deactivate() while playing16 was true
+        for (int n = 0; n < 20; ++n) i.block (true, 256);
+        CHECK (i.render (s, false, rects, 16, 1800) > 0);
+        hostLog.redraws = 0;
+        i.p->deactivate (i.p);
+        CHECK (hostLog.redraws == 1);
+        usleep (120 * 1000);
+        hostLog.redraws = 0;
+        i.timer->on_timer (i.p, timerId);
+        CHECK (hostLog.redraws == 0);
+        CHECK (i.p->activate (i.p, 44100.0, 1, 256));
+        CHECK (i.p->start_processing (i.p));
+        i.close();
+    }
+
+    // Bug 1.6: selector turn/push during active touch drag ends drag cleanly.
+    {
+        resetLog();
+        Inst i;
+        i.open();
+        i.showPage (0);
+        const int sx = L::slotX (0) + 100, sy = L::slotY (0) + 40;
+        i.out.list.clear();
+        CHECK (i.touch (SIXTEEN_TOUCH_DOWN, sx, sy));
+        CHECK (i.touch (SIXTEEN_TOUCH_MOVE, sx, sy - 30));
+        CHECK (i.screen->selector_turn (i.p, 1));
+        i.flush();
+        CHECK (i.out.oneGesture (ParamId::vcoFreq));
+        CHECK (! i.touch (SIXTEEN_TOUCH_UP, sx, sy - 30));
+
+        i.showPage (0);
+        i.out.list.clear();
+        CHECK (i.touch (SIXTEEN_TOUCH_DOWN, sx, sy));
+        CHECK (i.touch (SIXTEEN_TOUCH_MOVE, sx, sy - 30));
+        CHECK (i.screen->selector_push (i.p));
+        i.flush();
+        CHECK (i.out.oneGesture (ParamId::vcoFreq));
+        CHECK (! i.touch (SIXTEEN_TOUCH_UP, sx, sy - 30));
+
+        i.showTab (0);
+        i.out.list.clear();
+        const int cx = cellX (0) + 60, cy = cellY (0) + 16;
+        CHECK (i.touch (SIXTEEN_TOUCH_DOWN, cx, cy));
+        CHECK (i.touch (SIXTEEN_TOUCH_MOVE, cx, cy - 30));
+        CHECK (i.screen->selector_push (i.p));
+        i.flush();
+        CHECK (i.out.count (CLAP_EVENT_PARAM_GESTURE_BEGIN, ParamId::cv1First) == 1);
+        CHECK (i.out.count (CLAP_EVENT_PARAM_GESTURE_END, ParamId::cv1First) == 1);
+        CHECK (i.out.count (CLAP_EVENT_PARAM_GESTURE_BEGIN, ParamId::bits1) == 1);
+        CHECK (i.out.count (CLAP_EVENT_PARAM_GESTURE_END, ParamId::bits1) == 1);
+        CHECK (i.out.open.empty() && ! i.out.unbalanced);
+        CHECK (! i.touch (SIXTEEN_TOUCH_UP, cx, cy - 30));
+        i.close();
+    }
+
+    // Bug 1.7: dragging off a Bits square (> 4 px) cancels the toggle on lift; <= 4 px still toggles.
+    {
+        resetLog();
+        Inst i;
+        i.open();
+        i.showPage (6); // SEQ A, slot 4 is bits1
+        const int bx = L::slotX (4) + L::bitX + 2 * L::bitPitch + L::bitSize / 2;
+        const int by = L::slotY (4) + L::bitY + L::bitSize / 2;
+        const auto before = i.snapshot();
+        i.out.list.clear();
+        i.drag (bx, by, 0, -20);
+        i.flush();
+        CHECK (i.snapshot() == before && i.out.list.empty());
+
+        i.drag (bx, by, 2, -2, 1);
+        i.flush();
+        CHECK (changedIds (before, i.snapshot()) == std::vector<clap_id> { ParamId::bits1 });
+        CHECK (i.out.oneGesture (ParamId::bits1));
+        i.close();
+    }
+
+    // Bug 1.8b, 1.8c, 1.8e: orphan TOUCH_DOWN redraws, animationDue ignores sheet-only flashes on bank tabs,
+    // and bipolar bar at max has no 1 px right overhang.
+    {
+        resetLog();
+        Inst i;
+        i.open();
+        const clap_id timerId = hostLog.timers.begin()->first;
+        Surface s;
+        std::vector<sixteen_screen_rect_t> rects;
+
+        // 1.8b: orphan TOUCH_DOWN on empty space after touching a slot requests redraw and clears highlight.
+        i.showPage (0);
+        CHECK (i.render (s, true, rects, 16, 1000) == 1);
+        CHECK (i.touch (SIXTEEN_TOUCH_DOWN, L::slotX (0) + 100, L::slotY (0) + 40));
+        CHECK (i.render (s, false, rects, 16, 1010) > 0);
+        hostLog.redraws = 0;
+        CHECK (! i.touch (SIXTEEN_TOUCH_DOWN, 2, 2));
+        CHECK (hostLog.redraws == 1);
+        CHECK (i.render (s, false, rects, 16, 1020) > 0);
+
+        // 1.8c: button flash expiry on VOICE tab does not trigger animationDue().
+        i.showTab (0);
+        i.tap (buttonX (7), buttonY); // SAVE button flash
+        i.showTab (1);
+        i.render (s, true, rects, 16, 1030);
+        usleep (200 * 1000);
+        hostLog.redraws = 0;
+        i.timer->on_timer (i.p, timerId);
+        CHECK (hostLog.redraws == 0);
+
+        // 1.8e: bipolar bar at max (vcoEg1Amt = 1.0 in slot 1 on OSC) does not paint past track's right edge.
+        i.showPage (0);
+        i.flush ({ { ParamId::vcoEg1Amt, 1.0 } });
+        CHECK (i.render (s, true, rects, 16, 1040) == 1);
+        const int rightEdge = L::slotX (1) + 12 + (L::slotW - 24);
+        const int barY = L::slotY (1) + 70;
+        CHECK (s.px[(size_t) (barY * s.stride + rightEdge)] == 0xff26213c);
+        i.close();
+    }
+}
+
 // Pictures of the page for the control guide.
 void capture()
 {
@@ -1135,6 +1291,7 @@ int main (int argc, char** argv)
         { "redraws and the timer", testRedraws },
         { "minimal host", testMinimalHost },
         { "version 1", testVersion1 },
+        { "bug regressions", testBugRegressions },
         { "captures", capture },
     };
     for (const auto& [name, run] : tests)

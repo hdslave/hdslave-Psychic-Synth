@@ -56,8 +56,9 @@ class ScreenSp16
     void open (int w, int h);
     void close (Sp16Edits& out); // a drag still open ends here
     bool touch (int phase, int x, int y, Sp16Edits& out);
-    bool turn (int delta);
+    bool turn (int delta, Sp16Edits& out);
     bool push (Sp16Edits& out);
+    bool dragging() const { return drag != Drag::none; }
     // Paints what changed since the last render (everything when forced) and lists it in rects.
     uint32_t render (uint32_t* pixels, int w, int h, int stride, uint32_t nowMs, bool force, sixteen_screen_rect_t* rects,
                      uint32_t maxRects);

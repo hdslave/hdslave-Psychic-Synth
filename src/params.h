@@ -10,7 +10,7 @@
 #include <strings.h>
 
 #ifndef PSYCHIC_VERSION
-#define PSYCHIC_VERSION "0.3.1"
+#define PSYCHIC_VERSION "0.3.2"
 #endif
 
 namespace psychic

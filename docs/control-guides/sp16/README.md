@@ -20,7 +20,7 @@ The header holds three tabs and, at the right, the clock division, the scale and
 - **VOICE** has the oscillators, mixer, wavefolder, filter, envelopes and output.
 - **SEQ** has the clock, each sequencer's settings and their eight voltages.
 
-Tap a tab to switch to it. Push the selector to go to the next tab.
+Tap a tab to switch to it. Push the selector to flip the selected cell's gate on **SHEET**, or go to the next tab on **VOICE** and **SEQ**.
 
 ## SHEET
 

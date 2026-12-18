@@ -130,6 +130,15 @@ int main()
                 ours = ourClamp (x, -40.0f, 40.0f), theirs = libFmin (libFmax (x, -40.0f), 40.0f), ++checks;
                 if (! same (ours, theirs))
                     fail ("clampf", modes[mode], flush, x, 40.0f, ours, theirs);
+                ours = ourClamp (x, 0.0f, 1.0f), theirs = libFmin (libFmax (x, 0.0f), 1.0f), ++checks;
+                if (! same (ours, theirs))
+                    fail ("clampf_0_1", modes[mode], flush, x, 1.0f, ours, theirs);
+                ours = ourClamp (x, -0.0f, 1.0f), theirs = libFmin (libFmax (x, -0.0f), 1.0f), ++checks;
+                if (! same (ours, theirs))
+                    fail ("clampf_-0_1", modes[mode], flush, x, 1.0f, ours, theirs);
+                ours = ourClamp (x, -1.0f, -0.0f), theirs = libFmin (libFmax (x, -1.0f), -0.0f), ++checks;
+                if (! same (ours, theirs))
+                    fail ("clampf_-1_-0", modes[mode], flush, x, -0.0f, ours, theirs);
             }
         }
     setFpscr (0, false);

@@ -17,7 +17,7 @@
 
 ## Annotated control guides
 
-[MPC Sample](docs/control-guides/mpc/README.md)
+[MPC Sample](docs/control-guides/mpc/README.md) · [SP-16](docs/control-guides/sp16/README.md)
 
 [![Psychic on MPC Sample with callouts for its controls](docs/control-guides/mpc/overview.webp)](docs/control-guides/mpc/README.md)
 
@@ -27,10 +27,10 @@ Built for the Akai MPC Sample running [Melodee](https://github.com/keremimo/melo
 
 Its sequencers lock tightly to the host transport and beat grid. Under **hdslaveOS**, Psychic draws its animated **Contact Sheet** screen comparing saved and live steps side by side with direct per-cell gate and voltage editing.
 
-Version 0.3.1. Not yet run on the MPC: it is checked in Melodee's build image and loads in hdslaveOS's CLAP host
+Version 0.3.2. Not yet run on the MPC: it is checked in Melodee's build image and loads in hdslaveOS's CLAP host
 (`clap_check`), but nobody has played it on the device yet. The 0.3.0 drum map and banks (below) have not been tried
-on the device either. 0.3.1 changes nothing hdslaveOS can reach (it takes every report and never flushes): a report a
-host refuses is kept and sent later, for desktop hosts.
+on the device either. 0.3.2 fixes state/preset sync across inactive and active `paramsFlush`, synchronizes audio-thread
+state handoff, guards null output buffers and clears `constant_mask`; 0.3.1 kept refused reports for desktop hosts.
 
 ## Donate
 
@@ -379,16 +379,16 @@ moves the 23 scenarios that send a key outside 36–51 while Run is on, and no o
 random-0 at three block sizes (key 64), both notes scenarios, three step-pad scenarios (not the Run-off one) and both
 Unquantized keyboard scenarios (keys during their Run-on stretch). A build that logs such keys finds exactly these 23.
 The other 36 match 0.2.6. Four bank scenarios are new. The Run-off one (keys across every bank) renders the same on
-0.2.6 to the bit. Version 0.3.1 (refused reports kept) leaves all 63 fingerprints as they were.
+0.2.6 to the bit. Version 0.3.1 (refused reports kept) and version 0.3.2 (state/flush sync and output buffer guards) leave all 63 fingerprints as they were.
 
 ## Build for SP-16
 
-Version **0.3.1-sp16.2** is the edition for the SP-16 running DriftOS (32-bit ARM Linux, Cortex-A9).
+Version **0.3.2-sp16.1** is the edition for the SP-16 running DriftOS (32-bit ARM Linux, Cortex-A9).
 It is built from these sources with `PSYCHIC_SP16` defined. The engine, the CLAP id, the parameters (ids, ranges and
-choices), the presets and the state format are those of 0.3.1, so a state saved by one edition loads in the other. The
+choices), the presets and the state format are those of 0.3.2, so a state saved by one edition loads in the other. The
 define adds the SP-16 page (`org.sixteen.screen/2`, and `/1` for older hosts), twelve `clap.remote-controls` pages
 for the encoders, a timer for the page's animation, and the ARM flush-to-zero setting. Nothing in the MPC build
-changes with it: `build/Psychic.clap` stays byte for byte as it was. The [SP-16 control guide](docs/control-guides/sp16/README.md)
+changes with it: `build/Psychic.clap` stays at 0.3.2. The [SP-16 control guide](docs/control-guides/sp16/README.md)
 shows the page.
 
 Not yet run on an SP-16. It is checked under qemu-arm in the `sp16-toolchain:gcc11-egl` image and by the sp16plugins
@@ -427,22 +427,22 @@ Package the ZIP for the stick with the sp16plugins packager (it holds `Plugins/P
 `PluginDocs/hdslave Psychic-docs/`, the control guide and every licence):
 
 ```sh
-tools/package-sp16.sh ~/src/sp16plugins build/Psychic-sp16.clap build/Psychic-0.3.1-sp16.2.zip
+tools/package-sp16.sh ~/src/sp16plugins build/Psychic-sp16.clap build/Psychic-0.3.2-sp16.1.zip
 ```
 
 **Cost on the SP-16.** Guest instructions per audio callback of the unit binary under qemu-arm as a Cortex-A9, at
 44.1 kHz in 64-frame blocks and 120 BPM, from `tools/bench-sp16.sh` (the patches of `tools/bench.sh`, 4 seconds each).
 A 64-frame block lasts 1,451 µs.
 
-| Case | sp16.1 average | sp16.1 highest | sp16.2 average | sp16.2 highest |
+| Case | sp16.1 average | sp16.2 average | 0.3.2-sp16.1 average | 0.3.2-sp16.1 highest |
 |---|---:|---:|---:|---:|
-| Everything busy (the worst patch above) | 270,861 | 280,096 | 73,680 | 80,873 |
-| The default patch at 1/16 with a little Corrupt | 265,205 | 276,249 | 72,795 | 75,202 |
-| The same with Cutoff and Fold moving every 16 frames | 276,916 | 286,775 | 79,226 | 81,084 |
-| Stopped | 1,005 | 1,009 | 1,002 | 1,006 |
+| Everything busy (the worst patch above) | 270,861 | 73,680 | 61,398 | 71,129 |
+| The default patch at 1/16 with a little Corrupt | 265,205 | 72,795 | 54,067 | 59,062 |
+| The same with Cutoff and Fold moving every 16 frames | 276,916 | 79,226 | 59,098 | 63,321 |
+| Stopped | 1,005 | 1,002 | 869 | 869 |
 
 These are instructions, not time: cache misses and stalls are not in them, and the unit has not measured it. At one
-instruction a cycle the worst case would keep about 51 MHz of one core busy on average (sp16.1: 187 MHz).
+instruction a cycle the worst case would keep about 42 MHz of one core busy on average (0.3.1-sp16.2: 51 MHz; sp16.1: 187 MHz).
 
 In sp16.1 each callback made about 2,900 libm calls: `fmaxf` and `fminf` (the engine's clamp), `rintf` (2^x and the
 sine) and `floorf`. The MPC's ARMv8 has an instruction for each; ARMv7 has none. With the toolchain's libm, which does

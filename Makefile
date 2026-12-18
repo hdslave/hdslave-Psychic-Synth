@@ -33,7 +33,7 @@ $(OUT)/Psychic.clap: $(SOURCES) $(HEADERS) src/exports.map Makefile
 
 $(OUT)/host: tests/host.cpp tests/wav.h src/melodee_screen.h src/engine.h src/params.h Makefile
 	@mkdir -p $(OUT)
-	$(CXX) -std=c++17 -O2 $(WARN) -Ithird_party/clap/include tests/host.cpp -ldl -o $@
+	$(CXX) -std=c++17 -O2 $(WARN) -Ithird_party/clap/include tests/host.cpp -ldl -pthread -o $@
 
 $(OUT)/fingerprint: tests/fingerprint.cpp tests/fingerprint_scenarios.h Makefile
 	@mkdir -p $(OUT)
@@ -57,7 +57,7 @@ SAN := -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-fr
 sanitize: $(SOURCES) $(HEADERS) tests/host.cpp tests/wav.h src/melodee_screen.h Makefile
 	@mkdir -p $(OUT)/san
 	$(CXX) -std=c++17 $(SAN) -mcpu=cortex-a55 $(WARN) -fPIC -shared -Ithird_party/clap/include -Isrc $(SOURCES) -o $(OUT)/san/Psychic.clap
-	$(CXX) -std=c++17 $(SAN) $(WARN) -Ithird_party/clap/include tests/host.cpp -ldl -o $(OUT)/san/host
+	$(CXX) -std=c++17 $(SAN) $(WARN) -Ithird_party/clap/include tests/host.cpp -ldl -pthread -o $(OUT)/san/host
 	$(OUT)/san/host $(OUT)/san/Psychic.clap $(OUT)/san
 
 clean:
@@ -68,13 +68,13 @@ clean:
 # and its timer. Nothing above changes with it.
 SP16_CXX ?= arm-linux-gnueabi-g++
 SP16_OPT := -O3 -march=armv7-a -mtune=cortex-a9 -mfpu=neon -mfloat-abi=softfp -ffp-contract=fast -fno-math-errno -fno-trapping-math
-SP16_FLAGS := -DPSYCHIC_SP16 -DPSYCHIC_VERSION='"0.3.1-sp16.2"' -Ithird_party/sp16plugins
+SP16_FLAGS := -DPSYCHIC_SP16 -DPSYCHIC_VERSION='"0.3.2-sp16.1"' -Ithird_party/sp16plugins
 SP16_SOURCES := $(SOURCES) src/screen_sp16.cpp
 SP16_HEADERS := $(HEADERS) $(wildcard third_party/sp16plugins/sixteen/*.h)
 SP16_RUN ?= qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot
 SP16_TEST_FLAGS := -std=c++17 -O2 $(WARN) -Wno-psabi -Ithird_party/clap/include -Ithird_party/sp16plugins
 
-.PHONY: sp16 sp16-preview sp16-test sp16-fingerprint-update
+.PHONY: sp16 sp16-preview sp16-test sp16-sanitize sp16-fingerprint-update
 sp16: $(OUT)/Psychic-sp16.clap
 sp16-preview: $(OUT)/preview/data/driftos/Plugins/Psychic.clap
 
@@ -88,7 +88,7 @@ $(OUT)/preview/data/driftos/Plugins/Psychic.clap: $(SP16_SOURCES) $(SP16_HEADERS
 
 $(OUT)/sp16/host: tests/host.cpp tests/wav.h src/melodee_screen.h src/engine.h src/params.h Makefile
 	@mkdir -p $(@D)
-	$(SP16_CXX) $(SP16_TEST_FLAGS) tests/host.cpp -static-libstdc++ -static-libgcc -ldl -o $@
+	$(SP16_CXX) $(SP16_TEST_FLAGS) tests/host.cpp -static-libstdc++ -static-libgcc -ldl -pthread -o $@
 
 $(OUT)/sp16/sp16: tests/sp16.cpp tests/png.h src/params.h src/ui/sp16_layout.h $(wildcard third_party/sp16plugins/sixteen/*.h) Makefile
 	@mkdir -p $(@D)
@@ -109,6 +109,14 @@ sp16-test: sp16 $(OUT)/sp16/sp16 $(OUT)/sp16/host $(OUT)/sp16/fingerprint $(OUT)
 	$(SP16_RUN) $(OUT)/sp16/sp16 $(OUT)/Psychic-sp16.clap $(OUT)/sp16
 	$(SP16_RUN) $(OUT)/sp16/host $(OUT)/Psychic-sp16.clap $(OUT)/sp16
 	$(SP16_RUN) $(OUT)/sp16/fingerprint $(OUT)/Psychic-sp16.clap tests/fingerprint-sp16.txt > $(OUT)/sp16/fingerprint.log
+
+sp16-sanitize: $(SP16_SOURCES) $(SP16_HEADERS) tests/sp16.cpp tests/png.h tests/host.cpp tests/wav.h src/melodee_screen.h Makefile
+	@mkdir -p $(OUT)/sp16-san
+	$(CXX) -std=c++17 $(SAN) $(WARN) -fPIC -shared -Ithird_party/clap/include -Isrc $(SP16_FLAGS) $(SP16_SOURCES) -o $(OUT)/sp16-san/Psychic-sp16.clap
+	$(CXX) -std=c++17 $(SAN) $(WARN) -Ithird_party/clap/include -Ithird_party/sp16plugins -Isrc tests/sp16.cpp -ldl -o $(OUT)/sp16-san/sp16
+	$(CXX) -std=c++17 $(SAN) $(WARN) -Ithird_party/clap/include tests/host.cpp -ldl -pthread -o $(OUT)/sp16-san/host
+	$(OUT)/sp16-san/sp16 $(OUT)/sp16-san/Psychic-sp16.clap $(OUT)/sp16-san
+	$(OUT)/sp16-san/host $(OUT)/sp16-san/Psychic-sp16.clap $(OUT)/sp16-san
 
 # The SP-16 build's own hashes: its 32-bit float code rounds differently from the MPC's, so it has its own list.
 sp16-fingerprint-update: sp16 $(OUT)/sp16/fingerprint

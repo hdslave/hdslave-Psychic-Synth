@@ -13,6 +13,7 @@
 #include <clap/clap.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <chrono>
 #include <thread>
@@ -3352,6 +3353,229 @@ void testReleaseBeforeNextPress()
     }
 }
 
+// Bug 1.1: loadAll while inactive must not leave mainChanged/bufferLoaded set after applying to engine, so a
+// subsequent Save in paramsFlush is kept and not reverted on first process().
+void testInactiveLoadFlushSave()
+{
+    Instance savedSrc;
+    savedSrc.setup ({ { "Bits 1", 0x5a } });
+    std::vector<float> l, r;
+    savedSrc.render (128, 128, l, r, stopped, savedSrc.pressAt ({ { 0, "Save" } }));
+    savedSrc.setup ({ { "Bits 1", 0x07 } });
+    const auto bytes = saveState (savedSrc);
+
+    Instance a;
+    deactivate (a);
+    CHECK (loadState (a, bytes));
+    CHECK (a.value ("Bits 1") == 0x07);
+
+    Events e;
+    e.param (0, a.id ("Save"), 1.0);
+    OutEvents out;
+    a.params->flush (a.plugin, &e.in, &out.out);
+
+    reactivate (a);
+    a.render (128, 128, l, r, stopped, a.pressAt ({ { 0, "Recall" } }));
+    CHECK (a.value ("Bits 1") == 0x07);
+}
+
+// Bug 1.2: paramsFlush while active must apply pending mainChanged/bufferLoaded before handling events, so a
+// Recall or Save in flush acts on the loaded state/buffer rather than stale pre-load engine state.
+void testActiveLoadBeforeFlush()
+{
+    Instance b;
+    b.setup ({ { "Bits 1", 0x5a } });
+    std::vector<float> l, r;
+    b.render (128, 128, l, r, stopped, b.pressAt ({ { 0, "Save" } }));
+    b.setup ({ { "Bits 1", 0x10 } });
+    const auto stateB = saveState (b);
+
+    Instance a;
+    a.setup ({ { "Bits 1", 0x01 } });
+    a.render (128, 128, l, r, stopped, a.pressAt ({ { 0, "Save" } }));
+
+    CHECK (loadState (a, stateB)); // active, before any process() or flush()
+    {
+        Events e;
+        e.param (0, a.id ("Recall"), 1.0);
+        OutEvents out;
+        a.params->flush (a.plugin, &e.in, &out.out);
+        CHECK (a.value ("Bits 1") == 0x5a);
+    }
+    // Also verify Save in flush isn't dropped by a stale bufferLoaded flag.
+    CHECK (loadState (a, stateB)); // Bits 1 = 0x10, buffer Bits 1 = 0x5a
+    {
+        Events e;
+        e.param (0, a.id ("Save"), 1.0);
+        OutEvents out;
+        a.params->flush (a.plugin, &e.in, &out.out);
+    }
+    a.render (128, 128, l, r, stopped, a.pressAt ({ { 0, "Recall" } }));
+    CHECK (a.value ("Bits 1") == 0x10);
+}
+
+// Bug 1.3: Concurrent loadState on main thread vs process() on audio thread never tears values/buffer or
+// lets an old buffer pair with new values.
+void testConcurrentLoadSync()
+{
+    auto makeState = [] (int bits, double cv) {
+        Instance s;
+        std::vector<std::pair<std::string, double>> vals { { "Bits 1", (double) bits }, { "Bits 2", (double) bits } };
+        for (int k = 1; k <= 8; ++k)
+        {
+            vals.push_back ({ "Seq 1 CV " + std::to_string (k), cv });
+            vals.push_back ({ "Seq 2 CV " + std::to_string (k), cv });
+        }
+        s.setup (vals);
+        std::vector<float> l, r;
+        s.render (128, 128, l, r, stopped, s.pressAt ({ { 0, "Save" } }));
+        return saveState (s);
+    };
+    const auto stateA = makeState (0x0f, 0.5);
+    const auto stateB = makeState (0xf0, -0.5);
+
+    Instance a;
+    CHECK (loadState (a, stateA));
+    std::atomic<bool> done { false };
+    std::thread loader ([&] {
+        for (int n = 0; n < 500; ++n)
+        {
+            CHECK (loadState (a, (n & 1) ? stateB : stateA));
+            if ((n & 7) == 0)
+                (void) saveState (a);
+        }
+        done.store (true, std::memory_order_release);
+    });
+    std::vector<float> l, r;
+    const clap_id bits1 = a.id ("Bits 1"), bits2 = a.id ("Bits 2");
+    std::vector<clap_id> cvs;
+    for (int k = 1; k <= 8; ++k)
+    {
+        cvs.push_back (a.id ("Seq 1 CV " + std::to_string (k)));
+        cvs.push_back (a.id ("Seq 2 CV " + std::to_string (k)));
+    }
+    bool consistent = true;
+    while (! done.load (std::memory_order_acquire))
+    {
+        OutEvents out;
+        a.render (1, 1, l, r, stopped, a.pressAt ({ { 0, "Recall" } }), &out);
+        if (out.values.empty())
+            continue;
+        double b1 = -99.0, b2 = -99.0;
+        std::vector<double> cvVals;
+        for (const auto& v : out.values)
+        {
+            if (v.id == bits1) b1 = v.value;
+            else if (v.id == bits2) b2 = v.value;
+            else if (std::find (cvs.begin(), cvs.end(), v.id) != cvs.end()) cvVals.push_back (v.value);
+        }
+        if (b1 >= 0.0 && b2 >= 0.0 && cvVals.size() == 16)
+        {
+            const bool isA = (b1 == 0x0f && b2 == 0x0f && std::all_of (cvVals.begin(), cvVals.end(), [] (double x) { return x == 0.5; }));
+            const bool isB = (b1 == 0xf0 && b2 == 0xf0 && std::all_of (cvVals.begin(), cvVals.end(), [] (double x) { return x == -0.5; }));
+            consistent &= (isA || isB);
+        }
+    }
+    loader.join();
+    CHECK (consistent);
+    // Final settled state must match stateB cleanly (loader ended on n=499, odd -> stateB).
+    a.render (1, 1, l, r, stopped, a.pressAt ({ { 0, "Recall" } }));
+    CHECK (a.value ("Bits 1") == 0xf0 && a.value ("Seq 1 CV 1") == -0.5);
+}
+
+// Bug 1.4: On SP-16 build, a refused page PARAM_VALUE followed by GESTURE_END must emit BEGIN -> VALUE -> END
+// in order across flushes, and retryPageValues must request a follow-up report when GESTURE_END remains queued.
+void testSp16GestureOrderAfterRefusal()
+{
+    struct Sp16ScreenAbi
+    {
+        uint32_t struct_size, version;
+        bool (*preferred_size) (const void*, uint16_t*, uint16_t*);
+        void (*on_open) (const void*, uint16_t, uint16_t);
+        void (*on_close) (const void*);
+        uint32_t (*render) (const void*, const void*, bool, void*, uint32_t);
+        bool (*touch) (const void*, int32_t, int32_t, int32_t);
+        bool (*selector_turn) (const void*, int32_t);
+        bool (*selector_push) (const void*);
+    };
+    for (bool active : { true, false })
+    {
+        Instance a;
+        const auto* scr = static_cast<const Sp16ScreenAbi*> (a.plugin->get_extension (a.plugin, "org.sixteen.screen/2"));
+        if (! scr)
+            return; // MPC build does not have the SP-16 screen
+        if (! active)
+            deactivate (a);
+        scr->on_open (a.plugin, 780, 285);
+        CHECK (scr->touch (a.plugin, 0, 394, 24)); // VOICE tab (DOWN)
+        scr->touch (a.plugin, 2, 394, 24);         // UP
+        CHECK (scr->touch (a.plugin, 0, 108, 130)); // slot 0 (vcoFreq) DOWN
+        CHECK (scr->touch (a.plugin, 1, 108, 100)); // MOVE -> queues BEGIN + VALUE
+        CHECK (scr->touch (a.plugin, 2, 108, 100)); // UP -> queues END
+
+        struct Log
+        {
+            std::vector<uint16_t> types;
+            int refuseValues = 0;
+            clap_output_events out { this, [] (const clap_output_events* o, const clap_event_header* h) {
+                auto* self = static_cast<Log*> (o->ctx);
+                if (h->space_id != CLAP_CORE_EVENT_SPACE_ID) return true;
+                if (h->type == CLAP_EVENT_PARAM_VALUE && self->refuseValues > 0)
+                {
+                    --self->refuseValues;
+                    return false;
+                }
+                self->types.push_back (h->type);
+                return true;
+            } };
+        } log;
+        log.refuseValues = 2; // refused in takePageCommands AND first retryPageValues
+        Events none;
+        a.params->flush (a.plugin, &none.in, &log.out);
+        const int wakesBefore = wakes, flushesBefore = flushes;
+        a.params->flush (a.plugin, &none.in, &log.out); // retryPageValues sends VALUE; GESTURE_END remains queued
+        CHECK (active ? wakes > wakesBefore : flushes > flushesBefore);
+        a.params->flush (a.plugin, &none.in, &log.out); // takePageCommands sends GESTURE_END
+        CHECK ((log.types == std::vector<uint16_t> { CLAP_EVENT_PARAM_GESTURE_BEGIN, CLAP_EVENT_PARAM_VALUE, CLAP_EVENT_PARAM_GESTURE_END }));
+        scr->on_close (a.plugin);
+        if (! active)
+            reactivate (a);
+    }
+}
+
+// Bug 1.8d: Null audio_outputs / data32 / data32[0] return CLAP_PROCESS_ERROR, and constant_mask is cleared.
+void testProcessBufferGuards()
+{
+    Instance a;
+    const clap_input_events none { nullptr, [] (const clap_input_events*) { return 0u; },
+                                   [] (const clap_input_events*, uint32_t) -> const clap_event_header* { return nullptr; } };
+    OutEvents out;
+    clap_process p {};
+    p.frames_count = 64;
+    p.in_events = &none;
+    p.out_events = &out.out;
+    p.audio_outputs_count = 1;
+    p.audio_outputs = nullptr;
+    CHECK (a.plugin->process (a.plugin, &p) == CLAP_PROCESS_ERROR);
+
+    clap_audio_buffer buf {};
+    buf.channel_count = 2;
+    buf.data32 = nullptr;
+    p.audio_outputs = &buf;
+    CHECK (a.plugin->process (a.plugin, &p) == CLAP_PROCESS_ERROR);
+
+    float* chans[2] = { nullptr, nullptr };
+    buf.data32 = chans;
+    CHECK (a.plugin->process (a.plugin, &p) == CLAP_PROCESS_ERROR);
+
+    float l[64] {}, r[64] {};
+    chans[0] = l;
+    chans[1] = r;
+    buf.constant_mask = 3;
+    CHECK (a.plugin->process (a.plugin, &p) != CLAP_PROCESS_ERROR);
+    CHECK (buf.constant_mask == 0);
+}
+
 void demos (const std::string& folder)
 {
     // The factory presets, 8 s each at 120 BPM: each loaded by its key, written out to listen to.
@@ -3438,6 +3662,11 @@ int main (int argc, char** argv)
     testPageRetryAfterHostValue();
     testEngineSupersedesPageEdit();
     testReleaseBeforeNextPress();
+    testInactiveLoadFlushSave();
+    testActiveLoadBeforeFlush();
+    testConcurrentLoadSync();
+    testSp16GestureOrderAfterRefusal();
+    testProcessBufferGuards();
     testExtremes();
     demos (argv[2]);
     entry->deinit();

@@ -283,12 +283,12 @@ void ScreenSp16::standalone (uint32_t id, float value, Sp16Edits& out)
 
 void ScreenSp16::move (int x, int y, bool, Sp16Edits& out)
 {
-    if (drag == Drag::bit || drag == Drag::none)
+    if (drag == Drag::none)
         return;
     const int dx = x - originX, dy = originY - y;
     if (! axis && std::max (std::abs (dx), std::abs (dy)) > 4)
         axis = std::abs (dy) > std::abs (dx) ? 2 : 1;
-    if (! axis)
+    if (! axis || drag == Drag::bit)
         return;
     if (drag == Drag::cell)
     {
@@ -417,8 +417,9 @@ bool ScreenSp16::touch (int phase, int x, int y, Sp16Edits& out)
     return true;
 }
 
-bool ScreenSp16::turn (int delta)
+bool ScreenSp16::turn (int delta, Sp16Edits& out)
 {
+    finish (out);
     if (delta == 0)
         return false;
     if (tab == sheet)
@@ -435,6 +436,7 @@ bool ScreenSp16::turn (int delta)
 
 bool ScreenSp16::push (Sp16Edits& out)
 {
+    finish (out);
     if (tab == sheet)
     {
         const uint32_t id = bitsId (selection / 8);
@@ -477,10 +479,15 @@ bool ScreenSp16::animationDue() const
     }
     if (frame != ringFrame)
         return true;
-    for (int s = 0; s < 2; ++s)
-        if (flashAt (s, now, feed.hits[s].load (std::memory_order_acquire)) != flash[s])
+    if (tab == sheet)
+    {
+        for (int s = 0; s < 2; ++s)
+            if (flashAt (s, now, feed.hits[s].load (std::memory_order_acquire)) != flash[s])
+                return true;
+        if (buttonAt (now) != buttonLevel)
             return true;
-    return buttonAt (now) != buttonLevel;
+    }
+    return false;
 }
 
 // Painting ----------------------------------------------------------------------------------------------------------
@@ -842,7 +849,7 @@ void ScreenSp16::paintSlot (const Canvas& c, int s) const
     if (p.min < 0.0f)
     {
         const int centre = bx + bw / 2;
-        c.box (std::min (centre, end), by, std::abs (end - centre) + 1, 4, accent);
+        c.box (std::min (centre, end), by, std::abs (end - centre), 4, accent);
         c.box (centre, by - 2, 1, 8, muted);
     }
     else
