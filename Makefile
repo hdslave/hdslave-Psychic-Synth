@@ -68,7 +68,7 @@ clean:
 # and its timer. Nothing above changes with it.
 SP16_CXX ?= arm-linux-gnueabi-g++
 SP16_OPT := -O3 -march=armv7-a -mtune=cortex-a9 -mfpu=neon -mfloat-abi=softfp -ffp-contract=fast -fno-math-errno -fno-trapping-math
-SP16_FLAGS := -DPSYCHIC_SP16 -DPSYCHIC_VERSION='"0.3.2-sp16.1"' -Ithird_party/sp16plugins
+SP16_FLAGS := -DPSYCHIC_SP16 -DPSYCHIC_VERSION='"0.3.2-sp16.2"' -Ithird_party/sp16plugins
 SP16_SOURCES := $(SOURCES) src/screen_sp16.cpp
 SP16_HEADERS := $(HEADERS) $(wildcard third_party/sp16plugins/sixteen/*.h)
 SP16_RUN ?= qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot

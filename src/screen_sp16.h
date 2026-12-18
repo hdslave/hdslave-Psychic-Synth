@@ -55,6 +55,9 @@ class ScreenSp16
 
     void open (int w, int h);
     void close (Sp16Edits& out); // a drag still open ends here
+    // A state or preset loaded under a still-moving finger: end the drag (its gesture goes out through
+    // `out`) so the next MOVE cannot recompute from the pre-load origin over the loaded values.
+    void cancelDrag (Sp16Edits& out);
     bool touch (int phase, int x, int y, Sp16Edits& out);
     bool turn (int delta, Sp16Edits& out);
     bool push (Sp16Edits& out);
@@ -88,7 +91,7 @@ class ScreenSp16
     int slot = -1, bitIndex = -1, originX = 0, originY = 0, axis = 0;
     uint32_t dragId = CLAP_INVALID_ID;
     float originValue = 0.0f, lastSent = 0.0f;
-    bool onPunch = false, gesture = false;
+    bool onPunch = false, gesture = false, cancelled = false;
     int pressed = -1;
     bool pressPending = false;
     uint32_t pressedAt = 0;

@@ -241,6 +241,7 @@ void ScreenSp16::finish (Sp16Edits& out)
     if (gesture)
         out.add (Sp16Edit::end, dragId);
     gesture = false;
+    cancelled = false;
     drag = Drag::none;
     slot = bitIndex = -1;
     axis = 0;
@@ -251,6 +252,17 @@ void ScreenSp16::close (Sp16Edits& out)
     finish (out);
     pressPending = false;
     pressed = -1;
+}
+
+void ScreenSp16::cancelDrag (Sp16Edits& out)
+{
+    // End the gesture only and mark the drag cancelled: the finger may still be down, so the slot/origin
+    // stay for the lift (its UP then finishes quietly), but MOVEs send nothing over the loaded values.
+    // Clearing the drag here would orphan the UP and lose the end.
+    if (gesture)
+        out.add (Sp16Edit::end, dragId);
+    gesture = false;
+    cancelled = drag != Drag::none;
 }
 
 // A drag's value: the host hears a gesture begin before the first value that differs, and its end when the finger lifts.
@@ -285,6 +297,8 @@ void ScreenSp16::move (int x, int y, bool, Sp16Edits& out)
 {
     if (drag == Drag::none)
         return;
+    if (cancelled)
+        return; // cancelled by a load: the finger holds until it lifts, sending nothing over the load
     const int dx = x - originX, dy = originY - y;
     if (! axis && std::max (std::abs (dx), std::abs (dy)) > 4)
         axis = std::abs (dy) > std::abs (dx) ? 2 : 1;

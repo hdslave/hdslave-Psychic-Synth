@@ -356,7 +356,7 @@ void testDescriptorAndExtensions()
     CHECK (factory->get_plugin_count (factory) == 1);
     const auto* d = factory->get_plugin_descriptor (factory, 0);
     CHECK (d && std::strcmp (d->id, "com.hdslave.psychic") == 0);
-    CHECK (d && std::strcmp (d->version, "0.3.2-sp16.1") == 0);
+    CHECK (d && std::strcmp (d->version, "0.3.2-sp16.2") == 0);
     Inst i;
     CHECK (i.screen->struct_size >= sizeof (sixteen_plugin_screen_t) && i.screen->version == SIXTEEN_SCREEN_VERSION);
     CHECK (i.p->get_extension (i.p, CLAP_EXT_REMOTE_CONTROLS_COMPAT) == i.remote);
@@ -1209,6 +1209,28 @@ void testBugRegressions()
         const int rightEdge = L::slotX (1) + 12 + (L::slotW - 24);
         const int barY = L::slotY (1) + 70;
         CHECK (s.px[(size_t) (barY * s.stride + rightEdge)] == 0xff26213c);
+        i.close();
+    }
+
+    // Bug 2.1: a state loaded mid-drag ends the drag; the next MOVE sends nothing over the loaded value.
+    {
+        Inst other;
+        other.flush ({ { ParamId::vcoFreq, 0.8 } });
+        const auto saved = other.save();
+        resetLog();
+        Inst i;
+        i.open();
+        i.showPage (0);
+        const int sx = L::slotX (0) + 100, sy = L::slotY (0) + 40;
+        i.out.list.clear();
+        CHECK (i.touch (SIXTEEN_TOUCH_DOWN, sx, sy));
+        CHECK (i.touch (SIXTEEN_TOUCH_MOVE, sx, sy - 30));
+        i.load (saved);
+        CHECK (i.touch (SIXTEEN_TOUCH_UP, sx, sy - 30));
+        i.flush();
+        CHECK (i.out.count (CLAP_EVENT_PARAM_GESTURE_BEGIN, ParamId::vcoFreq) == 1 && i.out.count (CLAP_EVENT_PARAM_GESTURE_END, ParamId::vcoFreq) == 1);
+        CHECK (i.out.open.empty() && ! i.out.unbalanced);
+        CHECK (std::fabs (i.get (ParamId::vcoFreq) - 0.8) < 1e-6); // the load won, the drag sent nothing after it
         i.close();
     }
 }

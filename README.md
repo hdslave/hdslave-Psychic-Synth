@@ -383,7 +383,7 @@ The other 36 match 0.2.6. Four bank scenarios are new. The Run-off one (keys acr
 
 ## Build for SP-16
 
-Version **0.3.2-sp16.1** is the edition for the SP-16 running DriftOS (32-bit ARM Linux, Cortex-A9).
+Version **0.3.2-sp16.2** is the edition for the SP-16 running DriftOS (32-bit ARM Linux, Cortex-A9).
 It is built from these sources with `PSYCHIC_SP16` defined. The engine, the CLAP id, the parameters (ids, ranges and
 choices), the presets and the state format are those of 0.3.2, so a state saved by one edition loads in the other. The
 define adds the SP-16 page (`org.sixteen.screen/2`, and `/1` for older hosts), twelve `clap.remote-controls` pages
@@ -427,14 +427,14 @@ Package the ZIP for the stick with the sp16plugins packager (it holds `Plugins/P
 `PluginDocs/hdslave Psychic-docs/`, the control guide and every licence):
 
 ```sh
-tools/package-sp16.sh ~/src/sp16plugins build/Psychic-sp16.clap build/Psychic-0.3.2-sp16.1.zip
+tools/package-sp16.sh ~/src/sp16plugins build/Psychic-sp16.clap build/Psychic-0.3.2-sp16.2.zip
 ```
 
 **Cost on the SP-16.** Guest instructions per audio callback of the unit binary under qemu-arm as a Cortex-A9, at
 44.1 kHz in 64-frame blocks and 120 BPM, from `tools/bench-sp16.sh` (the patches of `tools/bench.sh`, 4 seconds each).
 A 64-frame block lasts 1,451 µs.
 
-| Case | sp16.1 average | sp16.2 average | 0.3.2-sp16.1 average | 0.3.2-sp16.1 highest |
+| Case | sp16.1 average | sp16.2 average | 0.3.2-sp16.2 average | 0.3.2-sp16.2 highest |
 |---|---:|---:|---:|---:|
 | Everything busy (the worst patch above) | 270,861 | 73,680 | 61,398 | 71,129 |
 | The default patch at 1/16 with a little Corrupt | 265,205 | 72,795 | 54,067 | 59,062 |

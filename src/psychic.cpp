@@ -247,7 +247,7 @@ bool paramsInfo (const clap_plugin*, uint32_t index, clap_param_info* info)
 bool paramsValue (const clap_plugin* plugin, clap_id id, double* value)
 {
     const int index = paramIndex (id);
-    if (index < 0)
+    if (index < 0 || value == nullptr)
         return false;
     const auto& p = of (plugin);
     *value = p.feed.value (p.values, index);
@@ -257,7 +257,7 @@ bool paramsValue (const clap_plugin* plugin, clap_id id, double* value)
 bool paramsToText (const clap_plugin*, clap_id id, double value, char* text, uint32_t size)
 {
     const int index = paramIndex (id);
-    if (index < 0 || size == 0)
+    if (index < 0 || size == 0 || text == nullptr)
         return false;
     formatParam (paramTable[index], (float) value, text, size);
     return true;
@@ -266,7 +266,7 @@ bool paramsToText (const clap_plugin*, clap_id id, double value, char* text, uin
 bool paramsFromText (const clap_plugin*, clap_id id, const char* text, double* value)
 {
     const int index = paramIndex (id);
-    if (index < 0)
+    if (index < 0 || text == nullptr || value == nullptr)
         return false;
     float v = 0.0f;
     if (! parseParam (paramTable[index], text, v))
@@ -650,12 +650,27 @@ void loadAll (Plugin& p, const float* values, const float* buffer = nullptr, boo
         p.feed.preview[i].store (ScreenFeed::noEdit, std::memory_order_release);
     }
 #ifdef PSYCHIC_SP16
+    // The page's drag ends with the load: a MOVE after it must not recompute from the pre-load origin.
+    // The gesture end rides the queue's kept gestures below (not a second apply16): loadAll still holds
+    // lockMain here, and apply16 would take it again. Cancel whenever a drag is in progress, gesture
+    // begun or not: a finger down but not yet past the dead-zone has no gesture to end, but its MOVE
+    // after the load must still not recompute from the pre-load origin.
+    Sp16Edits dragEnd;
+    if (p.screen16.dragging ())
+    {
+        p.screen16.cancelDrag (dragEnd);
+        p.gesture16 = false;
+    }
     // The page's queued values and presses go; its gestures stay, so the host still hears each begin with its end.
     unsigned kept = p.taken;
     for (unsigned n = p.taken; n != p.written; ++n)
         if (p.commands[n % Plugin::pageCapacity].gesture)
             p.commands[kept++ % Plugin::pageCapacity] = p.commands[n % Plugin::pageCapacity];
     p.written = kept;
+    // The cancelled drag's end joins the kept gestures, after any begin already queued for its parameter.
+    for (int n = 0; n < dragEnd.count; ++n)
+        if (dragEnd.list[n].kind == Sp16Edit::end)
+            p.commands[p.written++ % Plugin::pageCapacity] = Plugin::Command ({ dragEnd.list[n].id, 0.0f, false }, 0, 2);
     p.pageWaiting.store (p.taken != p.written, std::memory_order_release);
 #else
     p.taken = p.written;
@@ -873,10 +888,29 @@ void clearPlaying16 (Plugin& p)
 void pluginDeactivate (const clap_plugin* plugin)
 {
     auto& p = of (plugin);
-    p.active = false;
 #ifdef PSYCHIC_SP16
+    // Queued page values/presses do not survive a deactivate/reactivate cycle: a stale value flushed after
+    // reactivation would be pushed to the host over its newer value, and a press's age is counted in
+    // rendered frames, which do not advance while inactive, so it would fire unprompted on waking.
+    // Gesture brackets stay queued (and close), mirroring loadAll. Commands queued while inactive
+    // (after this) are unaffected.
+    lockMain (p);
+    unsigned kept = p.taken;
+    for (unsigned n = p.taken; n != p.written; ++n)
+        if (p.commands[n % Plugin::pageCapacity].gesture)
+            p.commands[kept++ % Plugin::pageCapacity] = p.commands[n % Plugin::pageCapacity];
+    p.written = kept;
+    for (uint32_t i = 0; i < paramCount; ++i)
+    {
+        p.edits[i].queued = 0;
+        p.edits[i].tell = false;
+        p.feed.preview[i].store (ScreenFeed::noEdit, std::memory_order_release);
+    }
+    p.pageWaiting.store (p.taken != p.written, std::memory_order_release);
+    unlock (p);
     clearPlaying16 (p);
 #endif
+    p.active = false;
 }
 bool pluginStart (const clap_plugin*) { return true; }
 void pluginStop (const clap_plugin* plugin)
