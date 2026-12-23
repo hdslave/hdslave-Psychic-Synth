@@ -2671,14 +2671,16 @@ void testUnquantizedKeys()
 // and a note, 36-51 in order.
 // A note played with Run off transposes the sequences, and goes on doing so once released (Run on again too, in the
 // quantized modes). A state or preset loaded then starts from the patch as saved: what the released note left goes. A
-// note still held keeps its pitch.
+// note still held keeps its pitch, and what it leaves once let go goes too (testLoadUnderHeldNote; Drone has no end to
+// ring out to, so there it goes as the key does).
 void testLoadDropsTransposition()
 {
     std::vector<float> l, r;
     Instance names;
     const double root = 320.0;
     auto near = [] (double hz, double want) { return std::fabs (hz / want - 1.0) < 0.003; };
-    const Values vco { { "Drone", 1.0 }, { "Bits 1", 1 }, { "Length 1", 1 }, { "VCO Freq", 0.5 }, { "VCO Level", 0.5 }, { "Mod VCO Level", 0.0 },
+    // (EG2 long, so that a key let go still rings: Drone alone ends the transposition there, not the envelope's end.)
+    const Values vco { { "Drone", 1.0 }, { "EG2 Decay", 0.9 }, { "Bits 1", 1 }, { "Length 1", 1 }, { "VCO Freq", 0.5 }, { "VCO Level", 0.5 }, { "Mod VCO Level", 0.0 },
                        { "FM Amt", 0.0 }, { "Fold", 0.0 }, { "VCW EG1 Amt", 0.0 }, { "VCO EG1 Amt", 0.0 }, { "Blend", 0.0 }, { "CV Range 1", 1.0 },
                        { "VCO Seq 1 Amt", 1.0 }, { "Seq 1 CV 1", 0.0 }, { "Run", 0.0 } };
     auto send = [&] (Instance& a, const std::function<void (Events&)>& what) {
@@ -2703,30 +2705,38 @@ void testLoadDropsTransposition()
     };
     for (const char* mode : { "Chromatic", "Unquantized" })
         for (const auto& release : releases)
-        {
-            Instance a;
-            auto v = vco;
-            v.push_back ({ "Quantize", names.valueOf ("Quantize", mode) });
-            a.setup (v);
-            const auto saved = saveState (a);
-            CHECK (near (pitch (a), root));
-            send (a, [] (Events& e) { e.note (0, CLAP_EVENT_NOTE_ON, 36, 0.8); });
-            CHECK (near (pitch (a), root / 4.0));
-            // Held: a load keeps its pitch. (Another key let go is not it.)
-            send (a, [] (Events& e) { e.note (0, CLAP_EVENT_NOTE_OFF, 40, 0.0); });
-            CHECK (loadState (a, saved) && near (pitch (a), root / 4.0));
-            // Let go: the pitch stays, until a load.
-            send (a, release.send);
-            if (! release.silences)
+            for (bool under : { false, true }) // loaded while the key is held too
+            {
+                Instance a;
+                auto v = vco;
+                v.push_back ({ "Quantize", names.valueOf ("Quantize", mode) });
+                a.setup (v);
+                const auto saved = saveState (a);
+                CHECK (near (pitch (a), root));
+                send (a, [] (Events& e) { e.note (0, CLAP_EVENT_NOTE_ON, 36, 0.8); });
                 CHECK (near (pitch (a), root / 4.0));
-            CHECK (loadState (a, saved));
-            const double hz = pitch (a);
-            if (debug()) std::printf ("debug load after %s (%s): %.2f Hz\n", release.name, mode, hz);
-            CHECK (near (hz, root));
-            // The keys play on from there.
-            send (a, [] (Events& e) { e.note (0, CLAP_EVENT_NOTE_ON, 48, 0.8); });
-            CHECK (near (pitch (a), root / 2.0));
-        }
+                // Held: a load keeps its pitch. (Another key let go is not it.)
+                send (a, [] (Events& e) { e.note (0, CLAP_EVENT_NOTE_OFF, 40, 0.0); });
+                if (under)
+                    CHECK (loadState (a, saved));
+                CHECK (near (pitch (a), root / 4.0));
+                // Let go: the pitch stays, until a load. Loaded already, the drone is the patch's again.
+                send (a, release.send);
+                if (! release.silences)
+                    CHECK (near (pitch (a), under ? root : root / 4.0));
+                if (under) // (a silence holds the drone shut until a strike)
+                    send (a, [&] (Events& e) { a.set (e, "Trigger", 1.0); });
+                else
+                    CHECK (loadState (a, saved));
+                const double hz = pitch (a);
+                if (debug()) std::printf ("debug load %s %s (%s): %.2f Hz\n", under ? "under, then" : "after", release.name, mode, hz);
+                CHECK (near (hz, root));
+                // The keys play on from there, and leave their pitch as ever.
+                send (a, [] (Events& e) { e.note (0, CLAP_EVENT_NOTE_ON, 48, 0.8); });
+                CHECK (near (pitch (a), root / 2.0));
+                send (a, [] (Events& e) { e.note (0, CLAP_EVENT_NOTE_OFF, 48, 0.0); });
+                CHECK (near (pitch (a), root / 2.0));
+            }
     // Loaded while not active, where no key is held, whatever was as it stopped.
     {
         Instance a;
@@ -2785,6 +2795,135 @@ void testLoadDropsTransposition()
             a.render (48000, 128, after ? heardAfter : heardFresh, r, from0);
         }
         CHECK (heardFresh == heardAfter);
+    }
+}
+
+// A state loaded under a held Run-off note, the VCAs on their envelope: the note keeps its pitch while it is held and as
+// it rings out, to the bit as with no load. Whatever sounds after it plays the patch as loaded: while it still rings or
+// once it is over.
+void testLoadUnderHeldNote()
+{
+    std::vector<float> l, r, rung[2];
+    Instance names;
+    const double root = 320.0;
+    auto near = [] (double hz, double want) { return std::fabs (hz / want - 1.0) < 0.003; };
+    auto send = [&] (Instance& a, const std::function<void (Events&)>& what) {
+        a.render (4096, 128, l, r, stopped, [&] (uint64_t at, uint32_t, Events& e) { if (at == 0) what (e); });
+    };
+    struct Next { const char* name; std::function<void (Instance&, Events&)> send; bool plays, sounds; const char* mode; };
+    const auto run = [] (Instance& a, Events& e) { a.set (e, "Run", 1.0); };
+    const std::vector<Next> nexts {
+        { "Trigger", [] (Instance& a, Events& e) { a.set (e, "Trigger", 1.0); }, false, true, "Chromatic" },
+        { "Trigger", [] (Instance& a, Events& e) { a.set (e, "Trigger", 1.0); }, false, true, "Unquantized" },
+        { "Drone", [] (Instance& a, Events& e) { a.set (e, "Drone", 1.0); }, false, true, "Chromatic" },
+        { "a pad", [&] (Instance& a, Events& e) { run (a, e); e.note (0, CLAP_EVENT_NOTE_ON, 36, 0.8); }, false, true, "Chromatic" },
+        { "a step", run, true, true, "Chromatic" },
+        { "Advance", [] (Instance& a, Events& e) { a.set (e, "Advance", 1.0); }, false, false, "Chromatic" },
+        { "a new note", [] (Instance&, Events& e) { e.note (0, CLAP_EVENT_NOTE_ON, 60, 0.8); }, false, true, "Chromatic" },
+    };
+    for (const auto& next : nexts)
+        for (double decay : { 0.9, 0.3 }) // still ringing when the next thing sounds, or over
+        {
+            const bool rings = decay > 0.5;
+            if (! rings && ! next.sounds)
+                continue;
+            for (int loaded = 0; loaded < 2; ++loaded)
+            {
+                Instance a;
+                a.setup ({ { "Drone", 0.0 }, { "EG2 Decay", decay }, { "Bits 1", 1 }, { "Length 1", 1 }, { "Bits 2", 0 }, { "EG Trig Mix", 0.0 },
+                           { "VCO Freq", 0.5 }, { "VCO Level", 0.5 }, { "Mod VCO Level", 0.0 }, { "FM Amt", 0.0 }, { "Fold", 0.0 },
+                           { "VCW EG1 Amt", 0.0 }, { "VCO EG1 Amt", 0.0 }, { "Blend", 0.0 }, { "CV Range 1", 1.0 }, { "VCO Seq 1 Amt", 1.0 },
+                           { "Seq 1 CV 1", 0.0 }, { "Run", 0.0 }, { "Quantize", names.valueOf ("Quantize", next.mode) } });
+                const auto saved = saveState (a);
+                send (a, [] (Events& e) { e.note (0, CLAP_EVENT_NOTE_ON, 36, 0.8); });
+                if (loaded)
+                    CHECK (loadState (a, saved));
+                a.render (4096, 128, l, r, stopped);
+                a.render (rings ? 24000 : 96000, 128, rung[loaded], r, stopped,
+                          [&] (uint64_t at, uint32_t, Events& e) { if (at == 0) e.note (0, CLAP_EVENT_NOTE_OFF, 36, 0.0); });
+                if (rings)
+                    CHECK (near (frequency (rung[loaded], 4000, 24000), root / 4.0));
+                CHECK (std::any_of (rung[loaded].end() - 1000, rung[loaded].end(), [] (float x) { return x != 0.0f; }) == rings);
+                a.setup ({ { "EG2 Decay", 0.9 } }); // long enough to measure
+                a.render (20000, 128, l, r, next.plays ? from0 : stopped, [&] (uint64_t at, uint32_t, Events& e) { if (at == 0) next.send (a, e); });
+                const double hz = frequency (l, 2000, 6000);
+                if (debug()) std::printf ("debug %s after a note %s (%s): %.2f Hz\n", next.name, loaded ? "loaded under" : "held", rings ? "ringing" : "over", hz);
+                CHECK (near (hz, loaded || std::string (next.name) == "a new note" ? root : root / 4.0));
+            }
+            CHECK (rung[0] == rung[1]);
+        }
+    // The key let go and a Trigger inside blocks of any size: the same output.
+    {
+        std::vector<float> first;
+        for (uint32_t block : { 64u, 1u, 37u, 128u, 4096u })
+        {
+            Instance a;
+            a.setup ({ { "Drone", 0.0 }, { "EG2 Decay", 0.7 }, { "Bits 1", 0 }, { "Bits 2", 0 }, { "Run", 0.0 }, { "Quantize", names.valueOf ("Quantize", "Chromatic") } });
+            const auto saved = saveState (a);
+            send (a, [] (Events& e) { e.note (0, CLAP_EVENT_NOTE_ON, 36, 0.8); });
+            CHECK (loadState (a, saved));
+            a.render (24000, block, l, r, stopped, [&] (uint64_t at, uint32_t n, Events& e) {
+                if (5000 >= at && 5000 < at + n) e.note ((uint32_t) (5000 - at), CLAP_EVENT_NOTE_OFF, 36, 0.0);
+                if (12000 >= at && 12000 < at + n) e.param ((uint32_t) (12000 - at), a.id ("Trigger"), 1.0);
+            });
+            if (first.empty())
+                first = l;
+            CHECK (l == first && *std::max_element (l.begin(), l.end()) > 0.0f);
+        }
+    }
+    // Drone turned on, or off, as the key is let go, on one frame, whichever comes first: turned on, the drone is the
+    // patch's; turned off, the note rings out at its pitch.
+    for (bool on : { true, false })
+        for (uint32_t frame : { 0u, 50u })
+            for (bool keyFirst : { false, true })
+            {
+                Instance a;
+                a.setup ({ { "Drone", on ? 0.0 : 1.0 }, { "EG2 Decay", 0.9 }, { "Bits 1", 0 }, { "Bits 2", 0 }, { "VCO Freq", 0.5 }, { "VCO Level", 0.5 },
+                           { "Mod VCO Level", 0.0 }, { "FM Amt", 0.0 }, { "Fold", 0.0 }, { "VCW EG1 Amt", 0.0 }, { "VCO EG1 Amt", 0.0 }, { "Blend", 0.0 },
+                           { "VCO Seq 1 Amt", 1.0 }, { "Run", 0.0 }, { "Quantize", names.valueOf ("Quantize", "Chromatic") } });
+                const auto saved = saveState (a);
+                send (a, [] (Events& e) { e.note (0, CLAP_EVENT_NOTE_ON, 36, 0.8); });
+                CHECK (loadState (a, saved));
+                a.render (4096, 128, l, r, stopped);
+                send (a, [&] (Events& e) {
+                    if (keyFirst) e.note (frame, CLAP_EVENT_NOTE_OFF, 36, 0.0);
+                    e.param (frame, a.id ("Drone"), on ? 1.0 : 0.0);
+                    if (! keyFirst) e.note (frame, CLAP_EVENT_NOTE_OFF, 36, 0.0);
+                });
+                a.render (20000, 128, l, r, stopped);
+                const double hz = frequency (l, 0, 20000);
+                if (debug()) std::printf ("debug Drone %s with the key let go at %u (%s first): %.2f Hz\n", on ? "on" : "off", frame, keyFirst ? "key" : "Drone", hz);
+                // (Off after the key, past the first frame, whose settings come before its notes: Drone still held the
+                // VCAs open as the key went, and the transposition went then.)
+                CHECK (near (hz, on || (keyFirst && frame > 0) ? root : root / 4.0));
+            }
+    // Silent steps leave the note ringing at its pitch.
+    {
+        Instance a;
+        a.setup ({ { "Drone", 0.0 }, { "EG2 Decay", 0.9 }, { "Bits 1", 0 }, { "Bits 2", 0 }, { "VCO Freq", 0.5 }, { "VCO Level", 0.5 }, { "Mod VCO Level", 0.0 },
+                   { "FM Amt", 0.0 }, { "Fold", 0.0 }, { "VCW EG1 Amt", 0.0 }, { "VCO EG1 Amt", 0.0 }, { "Blend", 0.0 }, { "VCO Seq 1 Amt", 1.0 },
+                   { "Run", 0.0 }, { "Quantize", names.valueOf ("Quantize", "Chromatic") } });
+        const auto saved = saveState (a);
+        send (a, [] (Events& e) { e.note (0, CLAP_EVENT_NOTE_ON, 36, 0.8); });
+        CHECK (loadState (a, saved));
+        send (a, [] (Events& e) { e.note (0, CLAP_EVENT_NOTE_OFF, 36, 0.0); });
+        a.render (24000, 128, l, r, from0, [&] (uint64_t at, uint32_t, Events& e) { if (at == 0) run (a, e); });
+        CHECK (near (frequency (l, 4000, 24000), root / 4.0));
+    }
+    // Started afresh with the key held through the load: no key is held then, and the drone is the patch's.
+    {
+        Instance a;
+        a.setup ({ { "Drone", 1.0 }, { "Bits 1", 0 }, { "Bits 2", 0 }, { "VCO Freq", 0.5 }, { "VCO Level", 0.5 }, { "Mod VCO Level", 0.0 }, { "FM Amt", 0.0 },
+                   { "Fold", 0.0 }, { "VCW EG1 Amt", 0.0 }, { "VCO EG1 Amt", 0.0 }, { "Blend", 0.0 }, { "VCO Seq 1 Amt", 1.0 }, { "Run", 0.0 },
+                   { "Quantize", names.valueOf ("Quantize", "Unquantized") } });
+        const auto saved = saveState (a);
+        send (a, [] (Events& e) { e.note (0, CLAP_EVENT_NOTE_ON, 36, 0.8); });
+        CHECK (loadState (a, saved));
+        a.render (4096, 128, l, r, stopped);
+        deactivate (a);
+        reactivate (a);
+        a.render (20000, 128, l, r, stopped);
+        CHECK (near (frequency (l, 4000, 20000), root));
     }
 }
 
@@ -4129,6 +4268,7 @@ int main (int argc, char** argv)
     testStepPads();
     testUnquantizedKeys();
     testLoadDropsTransposition();
+    testLoadUnderHeldNote();
     testPadMap (argv[1]);
     testDrumBanks();
     testScreen();

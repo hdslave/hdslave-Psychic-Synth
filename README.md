@@ -194,8 +194,9 @@ The public CLAP parameter names and their panel equivalents are listed below.
   once.
 - **Run off (the sequencer off): every key plays its own note, exactly as in 0.2.6.** There are no banks. As on the
   panel, the note transposes the quantized sequences by its distance from middle C (60), and the transposition holds
-  until the next note, or until a preset or a state is loaded once the key is let go: that starts from the patch as
-  saved (since 0.3.3). It also fires both envelopes at its velocity, so Psychic plays like a mono synth. Bank B's pad 1
+  until the next note, or until a preset or a state is loaded: that starts from the patch as saved (since 0.3.3). A key
+  still held through the load keeps its pitch until it is let go and has rung out (with Drone on, until it is let go);
+  what sounds next plays as loaded. It also fires both envelopes at its velocity, so Psychic plays like a mono synth. Bank B's pad 1
   (key 52) is 16 semitones above pad A01 (36), as an outside keyboard or a recorded note plays it. This holds
   Unquantized too: there the note's distance from middle C is added to the CV as it is, so pads 1, 2 and 13 (notes
   36, 37 and 48) play a semitone and an octave apart, with VCO Seq 1 Amt at QTZ.
@@ -343,7 +344,8 @@ The tests load the plug-in through the CLAP API and check:
   pads untransposed; Run switched over a held transposition (it goes and comes back), and on a note's frame (settings
   first); the same output at every block size;
 - a state loaded after a Run-off note was let go (every way a host lets go of one) sounding untransposed, one still held
-  keeping its pitch, and every preset after one the same to the bit as without it;
+  keeping its pitch and ringing out to the bit as with no load, what sounds after it (Trigger, a pad, a step, Advance,
+  Drone turned on) untransposed, and every preset after one the same to the bit as without it;
 - the drum map (0.3.0): in the binary, 16 levels named and on notes 36–51 in order; the banks with Run on: pad 1 of
   banks A–D, past D and below A measured (an octave a bank, at most three up and two down), pads of banks B, C and D an
   octave, two and three above bank A's, SEQ 2's bank pad only moving SEQ 2, chained to both, Unquantized, two pads on
@@ -401,10 +403,10 @@ guards) and version 0.3.3 leave all 63 fingerprints as they were: no scenario lo
 
 ## Build for SP-16
 
-Version **0.3.2-sp16.2** is the edition for the SP-16 running DriftOS (32-bit ARM Linux, Cortex-A9).
+Version **0.3.3-sp16.1** is the edition for the SP-16 running DriftOS (32-bit ARM Linux, Cortex-A9).
 It is built from these sources with `PSYCHIC_SP16` defined. The engine, the CLAP id, the parameters (ids, ranges and
-choices), the presets and the state format are those of 0.3.2, so a state saved by one edition loads in the other.
-Built from the sources as they are now, it also has 0.3.3's fixes to the notes, jumps and reports the two share. The
+choices), the presets and the state format are those of 0.3.3, so a state saved by one edition loads in the other. It
+has 0.3.3's fixes to the notes, jumps and reports the two share. The
 define adds the SP-16 page (`org.sixteen.screen/2`, and `/1` for older hosts), twelve `clap.remote-controls` pages
 for the encoders, a timer for the page's animation, and the ARM flush-to-zero setting. Nothing in the MPC build
 changes with it. The [SP-16 control guide](docs/control-guides/sp16/README.md)
@@ -446,7 +448,7 @@ Package the ZIP for the stick with the sp16plugins packager (it holds `Plugins/P
 `PluginDocs/hdslave Psychic-docs/`, the control guide and every licence):
 
 ```sh
-tools/package-sp16.sh ~/src/sp16plugins build/Psychic-sp16.clap build/Psychic-0.3.2-sp16.2.zip
+tools/package-sp16.sh ~/src/sp16plugins build/Psychic-sp16.clap build/Psychic-0.3.3-sp16.1.zip
 ```
 
 **Cost on the SP-16.** Guest instructions per audio callback of the unit binary under qemu-arm as a Cortex-A9, at

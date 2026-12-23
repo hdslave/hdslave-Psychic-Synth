@@ -380,6 +380,8 @@ public:
         playing = false;
         reached = -1.0e300;
         heldKey = heldId = -1;
+        if (outlived)
+            dropTranspose();
         for (auto& c : clocks)
             c = Clock {};
         for (auto& l : lanes)
@@ -427,7 +429,11 @@ public:
                 break;
             case drone: // Drone turned on holds the VCAs open, whatever silence came before (silence())
                 if (v >= 0.5f)
+                {
                     silenced = false;
+                    if (outlived)
+                        dropTranspose();
+                }
                 break;
             case bits1: lanes[0].bits = (uint8_t) v; break;
             case bits2: lanes[1].bits = (uint8_t) v; break;
@@ -448,15 +454,23 @@ public:
     {
         switch (id)
         {
-            case ParamId::trigger: strikeLevel (1.0f); break;
+            case ParamId::trigger:
             case ParamId::advance:
-                // Moves both play heads (and their write heads) on a bit, without playing; not while running.
-                if (! running())
+                // Trigger strikes; after a note held through a load it first lands on the loaded pitch. Advance moves
+                // both play heads (and their write heads) on a bit, without playing; not while running.
+                // One call of stepped() serves both: a second one here changes how the MPC build's compiler fuses the
+                // pitch calculation after Advance (see quantizeSemitones).
+                if (id == ParamId::advance ? ! running() : outlived && heldKey < 0)
                 {
-                    for (int s = 0; s < 2; ++s)
-                        moveOn (s, false);
+                    if (id == ParamId::advance)
+                        for (int s = 0; s < 2; ++s)
+                            moveOn (s, false);
+                    else
+                        dropTranspose();
                     stepped();
                 }
+                if (id == ParamId::trigger)
+                    strikeLevel (1.0f);
                 break;
             case ParamId::reset:
                 // Both play heads back to bit 1: the next clock plays it. The write heads keep their distance.
@@ -499,6 +513,7 @@ public:
         }
         transpose = (float) (key - transposeNote);
         heldKey = key, heldId = id;
+        outlived = false;
         updateShift();
 #if defined(PSYCHIC_SP16) && defined(__arm__)
         seqCvDirty = true;
@@ -511,11 +526,18 @@ public:
     }
 
     // A key let go (`key` -1: every key; `id` -1: whichever note it was). The sound and the transposition stay as they
-    // are: it only tells the next state or preset load whether the note that set the transposition is still held.
+    // are: it only tells the next state or preset load whether the note that set the transposition is still held. If one
+    // was loaded while it was (`outlived`), the transposition goes now, unless the note still rings: then it goes with
+    // what sounds next (an on bit, a pad, Trigger, Drone turned on).
     void noteOff (int key, int32_t id = -1)
     {
         if ((key < 0 || key == heldKey) && (id < 0 || heldId < 0 || id == heldId))
+        {
             heldKey = heldId = -1;
+            // (Drone as it is set, not open(): a Drone turned on or off on this frame has not reached `droning` yet.)
+            if (outlived && (eg2.idle() || (knob[ParamId::drone] >= 0.5f && ! silenced)))
+                dropTranspose();
+        }
     }
 
     // The host's silence (a choke, All Sound Off, All Notes Off): both envelopes stop and the VCAs shut, Drone
@@ -533,9 +555,10 @@ public:
     // A state or preset was loaded over whatever was sounding: the knobs are where the load put them at once
     // (no easing to them across the next millisecond), and it sounds as loaded: a drone patch drones, as in an
     // instance that was never silenced. It starts from the patch as saved, so the transposition a released note left
-    // goes (a note still held keeps its pitch).
+    // goes (a note still held keeps its pitch until it is let go and has rung out: noteOff).
     void settle()
     {
+        outlived = heldKey >= 0;
         dropTranspose();
         if (dirty)
             retarget();
@@ -825,6 +848,8 @@ private:
         if (! ((lanes[lane].bits >> bit) & 1))
             return false;
         l.held = lanes[lane].cv[bit];
+        if (outlived)
+            dropTranspose();
 #if defined(PSYCHIC_SP16) && defined(__arm__)
         seqCvDirty = true;
 #endif
@@ -988,6 +1013,8 @@ private:
     void preview (int pad, float velocity, float octaves)
     {
         const int lane = pad >> 3, bit = pad & 7;
+        if (outlived)
+            dropTranspose();
         for (int s = 0; s < 2; ++s)
         {
             Lane& l = lanes[s];
@@ -1021,10 +1048,14 @@ private:
         smooth[cut] = target[cut];
     }
 
-    // A load: the transposition of a note no longer held goes.
+    // A load (or, once its key is let go, a note that was held through one): the transposition of a note no longer held
+    // goes.
     [[gnu::noinline]] void dropTranspose()
     {
-        if (heldKey >= 0 || transpose == 0.0f)
+        if (heldKey >= 0)
+            return;
+        outlived = false;
+        if (transpose == 0.0f)
             return;
         transpose = 0.0f;
         updateShift();
@@ -1414,6 +1445,7 @@ private:
     float transpose = 0.0f;
     int heldKey = -1;     // the key that set it, while held (-1: let go), and its note id
     int32_t heldId = -1;
+    bool outlived = false; // a state or preset was loaded while that key was held: what comes after the note plays as loaded
     float cvShift = 0.0f; // the transposition an Unquantized sequence gets with Run off, in octaves (retarget)
     float laneShift[2] {}; // cvShift plus each CV output's pad bank octaves (retarget)
     int order = 0;

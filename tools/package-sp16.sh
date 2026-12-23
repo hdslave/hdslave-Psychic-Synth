@@ -1,7 +1,7 @@
 #!/bin/sh
 # The SP-16 ZIP: Plugins/Psychic.clap, and the control guide with every licence in PluginDocs/hdslave Psychic-docs/.
 # The sp16plugins packager checks that the .clap is a 32-bit ARM ELF and lays out the stick.
-#   tools/package-sp16.sh SP16PLUGINS_CHECKOUT build/Psychic-sp16.clap build/Psychic-0.3.2-sp16.2.zip
+#   tools/package-sp16.sh SP16PLUGINS_CHECKOUT build/Psychic-sp16.clap build/Psychic-0.3.3-sp16.1.zip
 set -eu
 if [ "$#" -ne 3 ]; then
     echo "Usage: $0 <sp16plugins checkout> <unit .clap> <output.zip>" >&2
