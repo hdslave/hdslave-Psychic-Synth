@@ -223,6 +223,11 @@ void Screen::knobs (uint32_t ids[3]) const
     }
 }
 
+uint32_t Screen::takes () const
+{
+    return !group && selection < cellCount ? uint32_t (SAMPLE_SCREEN_KEY_MUTE | SAMPLE_SCREEN_KEY_ERASE) : 0u;
+}
+
 bool Screen::input (const melodee_screen_input_t& e, Edit& out)
 {
     if (e.kind == MELODEE_SCREEN_STEP && !editing)
@@ -253,6 +258,15 @@ bool Screen::input (const melodee_screen_input_t& e, Edit& out)
                 inspector = true;
             else
                 out = {actions[selection - cellCount], 0, true};
+        }
+        else if (selection < cellCount && (e.kind == SAMPLE_SCREEN_MUTE || e.kind == SAMPLE_SCREEN_ERASE))
+        {
+            const uint32_t id = bitsId (cellPage ());
+            const int mask = int (feed.value (values, paramIndex (id))), cell = 1 << (selection % 8);
+            if (e.kind == SAMPLE_SCREEN_MUTE)
+                out = {id, float (mask ^ cell), false};
+            else
+                out = {id, float (mask & ~cell), false, cvId (selection)};
         }
         else
             return false;

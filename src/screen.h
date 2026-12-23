@@ -1,6 +1,7 @@
 #pragma once
 
 #include "melodee_screen.h"
+#include "mpc_host.h"
 #include "params.h"
 #include "ui/page.h"
 
@@ -40,6 +41,7 @@ class Screen
         uint32_t id = MELODEE_SCREEN_NO_CONTROL;
         float value = 0;
         bool press = false;
+        uint32_t also = MELODEE_SCREEN_NO_CONTROL; // a second parameter, to 0 (ERASE: the cell's CV with its bit)
     };
 
     Screen (const std::atomic<float>* values, const ScreenFeed& feed) : values (values), feed (feed) {}
@@ -48,6 +50,9 @@ class Screen
     bool input (const melodee_screen_input_t& input, Edit& edit);
     void knobs (uint32_t ids[3]) const;
     bool paint (const melodee_screen_frame_t& frame);
+
+    // The printed keys the page has a use for now: MUTE and ERASE, with a cell in hand.
+    uint32_t takes () const;
 
     bool animating () const { return spinning || (group == 0 && !inspector && (flash[0] || flash[1])); }
 

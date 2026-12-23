@@ -27,7 +27,7 @@ Built for the Akai MPC Sample running [Melodee](https://github.com/keremimo/melo
 
 Its sequencers lock tightly to the host transport and beat grid. Under **hdslaveOS**, Psychic draws its animated **Contact Sheet** screen comparing saved and live steps side by side with direct per-cell gate and voltage editing.
 
-Version 0.3.2. Not yet run on the MPC: it is checked in Melodee's build image and loads in hdslaveOS's CLAP host
+Version 0.3.3. Not yet run on the MPC: it is checked in Melodee's build image and loads in hdslaveOS's CLAP host
 (`clap_check`), but nobody has played it on the device yet. The 0.3.0 drum map and banks (below) have not been tried
 on the device either. 0.3.2 fixes state/preset sync across inactive and active `paramsFlush`, synchronizes audio-thread
 state handoff, guards null output buffers and clears `constant_mask`; 0.3.1 kept refused reports for desktop hosts.
@@ -58,6 +58,9 @@ During playback, the ring around the eye spins once every four quarter notes at 
 
 On the card, a filled punch is an open gate. The small bar beside it shows voltage above or below zero. Diamonds
 mark the write heads, and bars below the cells mark the play heads. Cells beyond the lane length are dimmed.
+Since 0.3.3 the MPC's **MUTE** key toggles the gate of the cell in hand, on the sheet and in the editor, and **ERASE**
+clears its gate and voltage. Psychic takes the two keys only while a cell is in hand, on a host that offers them
+(hdslaveOS, Melodee 1.1). Not yet run on the MPC.
 **Plus** opens the parameter pages. Use **Minus/Plus** to move between groups and hold **Shift** for the control guide.
 
 The custom screen uses `melodee.screen/1` on Melodee 0.7 and hdslaveOS based on it. Open Edit on the plug-in track or select PANEL on Stage. The SDK is by Kerem Kiliç (Ellic Studio).
@@ -457,3 +460,6 @@ smaller than the table shows.
 Copy `build/Psychic.clap` to `Melodee/Plugins/hdslave/hdslave Psychic.clap` on the card (or the staged
 card's folder), then pick it on an empty track: Stage, Plugin, hdslave, hdslave Psychic. It needs only libc and libm (glibc
 2.35 or older).
+
+Copy `assets/picker.png` beside it as `hdslave Psychic.png`: hdslaveOS 1.1 shows it in the Plug-ins picker. Other hosts
+ignore it.

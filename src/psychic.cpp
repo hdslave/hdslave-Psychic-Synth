@@ -74,6 +74,7 @@ struct Plugin
     std::atomic<bool> exchange { false };
     std::atomic<uint32_t> loads { 0 };
     const melodee_screen_host_t* hostScreen = nullptr;
+    PageKeys keys;
     const clap_host_params* hostParams = nullptr;
     const clap_host_tail* hostTail = nullptr;
     std::atomic<bool> tailPending { false }; // Drone or EG2 Decay moved: tell the host from the next block
@@ -831,7 +832,8 @@ const clap_plugin_note_ports noteExtension { noteCount, noteGet };
 bool pluginInit (const clap_plugin* plugin)
 {
     auto& p = of (plugin);
-    p.hostScreen = static_cast<const melodee_screen_host_t*> (p.host->get_extension (p.host, MELODEE_SCREEN_CLAP_HOST));
+    p.hostScreen = static_cast<const melodee_screen_host_t*> (screenHostOf (p.host));
+    p.keys.find (p.host);
     p.hostParams = static_cast<const clap_host_params*> (p.host->get_extension (p.host, CLAP_EXT_PARAMS));
     p.hostTail = static_cast<const clap_host_tail*> (p.host->get_extension (p.host, CLAP_EXT_TAIL)); // may be absent
 #ifdef PSYCHIC_SP16
@@ -1069,31 +1071,37 @@ bool screenDraw (const void* plugin, const melodee_screen_frame_t* c)
         p.screen.setMemory (saved, full);
     }
     const bool drew = p.screen.paint (*c);
+    p.keys.offer (p.host, p.screen.takes());
     if (p.screen.animating()) requestPaint (p);
     return drew;
 }
 
 bool screenInput (const void* plugin, const melodee_screen_input_t* input)
 {
-    if (!plugin || !input || input->kind > MELODEE_SCREEN_STEP) return false;
+    if (!plugin || !input || input->kind > SAMPLE_SCREEN_ERASE) return false;
     auto& p = of (static_cast<const clap_plugin*> (plugin));
+    if (input->kind > SAMPLE_SCREEN_STEP && !p.keys.takes (p.screen.takes(), input->kind)) return false;
     Screen::Edit edit;
     if (!p.screen.input (*input, edit)) return false;
+    p.keys.offer (p.host, p.screen.takes());
     if (edit.id != CLAP_INVALID_ID)
     {
         lockMain (p);
-        if (p.written - p.taken == Plugin::pageCapacity)
+        const bool two = edit.also != MELODEE_SCREEN_NO_CONTROL;
+        if (p.written - p.taken > Plugin::pageCapacity - (two ? 2 : 1))
         {
             unlock (p);
             return false;
         }
-        p.commands[p.written++ % Plugin::pageCapacity] = {edit, edit.press ? p.audioFrames.load (std::memory_order_relaxed) : 0};
-        if (!edit.press)
-        {
-            const int i = paramIndex (edit.id);
-            p.feed.preview[i].store (edit.value, std::memory_order_release);
+        const auto queue = [&] (const Screen::Edit& e) {
+            p.commands[p.written++ % Plugin::pageCapacity] = {e, e.press ? p.audioFrames.load (std::memory_order_relaxed) : 0};
+            if (e.press) return;
+            const int i = paramIndex (e.id);
+            p.feed.preview[i].store (e.value, std::memory_order_release);
             ++p.edits[i].queued;
-        }
+        };
+        queue (edit);
+        if (two) queue ({edit.also, 0.0f, false});
         p.pageWaiting.store (true, std::memory_order_release);
         unlock (p);
         if (!edit.press)
@@ -1345,7 +1353,8 @@ const void* pluginExtension (const clap_plugin*, const char* id)
     if (std::strcmp (id, CLAP_EXT_REMOTE_CONTROLS) == 0 || std::strcmp (id, CLAP_EXT_REMOTE_CONTROLS_COMPAT) == 0) return &remoteControls16;
     if (std::strcmp (id, CLAP_EXT_TIMER_SUPPORT) == 0) return &timer16Extension;
 #endif
-    if (std::strcmp (id, MELODEE_SCREEN_CLAP) == 0) return &screenExtension;
+    // The Sample Plugin SDK's ID for the same table, for a host that knows only that one.
+    if (std::strcmp (id, MELODEE_SCREEN_CLAP) == 0 || std::strcmp (id, SAMPLE_SCREEN_CLAP) == 0) return &screenExtension;
     if (std::strcmp (id, CLAP_EXT_PARAMS) == 0) return &paramsExtension;
     if (std::strcmp (id, CLAP_EXT_STATE) == 0) return &stateExtension;
     if (std::strcmp (id, CLAP_EXT_AUDIO_PORTS) == 0) return &audioExtension;

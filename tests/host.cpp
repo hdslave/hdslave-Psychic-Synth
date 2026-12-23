@@ -9,6 +9,7 @@
 #include "wav.h"
 #include "../src/engine.h" // the Decimator alone: its impulse delay is measured below (testLatencyTail)
 #include "../src/melodee_screen.h"
+#include "../src/sample_screen.h"
 
 #include <clap/clap.h>
 
@@ -43,8 +44,13 @@ int paints = 0, wakes = 0, flushes = 0;
 int rescans = 0, presetsLoaded = 0, presetErrors = 0;
 int tailNotices = 0;
 bool offerTail = true; // false: a host without clap.tail (testTailNotices)
+// A host with the MPC's printed keys to hand over (sample_screen.h), while testPageKeys plays one.
+bool mpcHost = false;
+uint32_t pageKeys = 0;
 const void* hostExtension (const clap_host*, const char* id)
 {
+    static const sample_screen_host_2_t mpc { [] (const void*, uint32_t) {}, [] (const void*, uint32_t keys) { pageKeys = keys; }, nullptr };
+    if (mpcHost && std::strcmp (id, SAMPLE_SCREEN_CLAP_HOST_2) == 0) return &mpc;
     static const melodee_screen_host_t screen { [] (const void*, uint32_t) { ++paints; } };
     if (std::strcmp (id, MELODEE_SCREEN_CLAP_HOST) == 0) return &screen;
     static const clap_host_log log { [] (const clap_host*, clap_log_severity s, const char* m) { std::printf ("  [plug-in log %d] %s\n", (int) s, m); } };
@@ -2693,6 +2699,40 @@ void testDrumBanks()
     }
 }
 
+// The contact sheet and its cell editor: MUTE turns the cell in hand off and on, ERASE clears it with its CV.
+void testPageKeys()
+{
+    { Instance without; CHECK (pageKeys == 0); }
+    mpcHost = true;
+    {
+        Instance a;
+        const auto* screen = static_cast<const melodee_screen_t*> (a.plugin->get_extension (a.plugin, SAMPLE_SCREEN_CLAP));
+        CHECK (screen != nullptr && screen == a.plugin->get_extension (a.plugin, MELODEE_SCREEN_CLAP));
+        const auto in = [&] (uint32_t kind, int value) { const melodee_screen_input_t e { kind, value, 0 }; return screen->input (a.plugin, &e); };
+        std::vector<uint32_t> pixels (MELODEE_SCREEN_WIDTH * MELODEE_SCREEN_PAGE_HEIGHT, 0);
+        melodee_screen_frame_t frame {};
+        frame.pixels = pixels.data(), frame.redraw_all = 1;
+        frame.width = frame.stride = MELODEE_SCREEN_WIDTH, frame.height = MELODEE_SCREEN_PAGE_HEIGHT;
+        CHECK (screen->draw (a.plugin, &frame) && pageKeys == (SAMPLE_SCREEN_KEY_MUTE | SAMPLE_SCREEN_KEY_ERASE));
+        a.setup ({ { "Bits 1", 109.0 }, { "Seq 1 CV 3", 0.5 }, { "Seq 1 CV 1", 0.25 } });
+        CHECK (in (SAMPLE_SCREEN_WHEEL, 2)); // cell 3, on in 109
+        CHECK (in (SAMPLE_SCREEN_MUTE, 0) && a.value ("Bits 1") == 105.0 && a.value ("Seq 1 CV 3") == 0.5);
+        CHECK (in (SAMPLE_SCREEN_MUTE, 0) && a.value ("Bits 1") == 109.0);
+        CHECK (in (SAMPLE_SCREEN_PUSH, 0) && pageKeys == (SAMPLE_SCREEN_KEY_MUTE | SAMPLE_SCREEN_KEY_ERASE));
+        CHECK (in (SAMPLE_SCREEN_ERASE, 0) && a.value ("Bits 1") == 105.0 && a.value ("Seq 1 CV 3") == 0.0 && a.value ("Seq 1 CV 1") == 0.25);
+        CHECK (in (SAMPLE_SCREEN_ERASE, 0) && a.value ("Bits 1") == 105.0); // empty already: still empty
+        OutEvents told;
+        a.params->flush (a.plugin, nullptr, &told.out);
+        CHECK (told.of (a.id ("Seq 1 CV 3")).size() >= 1 && told.of (a.id ("Bits 1")).back() == 105.0);
+        a.setup ({});
+        CHECK (a.value ("Bits 1") == 105.0 && a.value ("Seq 1 CV 3") == 0.0);
+        CHECK (in (SAMPLE_SCREEN_WHEEL, 14) && in (SAMPLE_SCREEN_STEP, -1)); // back to the sheet
+        CHECK (in (SAMPLE_SCREEN_WHEEL, 16) && pageKeys == 0 && ! in (SAMPLE_SCREEN_ERASE, 0)); // on SHIFT A: no cell in hand
+        CHECK (in (SAMPLE_SCREEN_WHEEL, -1) && pageKeys != 0 && in (SAMPLE_SCREEN_STEP, 1) && pageKeys == 0 && ! in (SAMPLE_SCREEN_MUTE, 0));
+    }
+    mpcHost = false, pageKeys = 0;
+}
+
 void testScreen()
 {
     Instance a;
@@ -3652,6 +3692,7 @@ int main (int argc, char** argv)
     testPadMap (argv[1]);
     testDrumBanks();
     testScreen();
+    testPageKeys();
     testScreenPressSleep();
     testButtonReleaseRetry();
     testInactiveButtonRelease();
