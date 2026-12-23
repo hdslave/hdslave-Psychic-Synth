@@ -340,6 +340,13 @@ struct Decimator
 // at 48 kHz is about 1e-5 frames: a clock that falls on a block's first frame could otherwise come a frame late, by
 // how the host's rounding fell for that block, so the sound would depend on the block size.
 constexpr double clockSlack = 1.0e-3;
+// A place moved by less than a 64th note (in quarters: hdslaveOS's own jump tolerance) is not a jump. hdslaveOS works
+// the place out from its ticks, so it is not quite a straight line from block to block (a swung tick, a tick on a
+// block's edge, MTC's trim: up to 0.0021 of a quarter), and a plug-in two tracks play is run twice a block (its second
+// call told a block on, the next block's first a block back).
+constexpr double jumpBeats = 1.0 / 16.0;
+// A move of exactly a 64th note rounds to either side of it: it is not past it.
+constexpr double jumpSlack = 1.0e-9;
 
 class Engine
 {
@@ -371,6 +378,8 @@ public:
         tick = 0;
         now = 0;
         playing = false;
+        reached = -1.0e300;
+        heldKey = heldId = -1;
         for (auto& c : clocks)
             c = Clock {};
         for (auto& l : lanes)
@@ -479,7 +488,8 @@ public:
     // sequences by its distance from middle C (Unquantized too: see retarget and updateShift) and, the sequencers not
     // running, triggers both envelopes at its velocity. A change of Run or Quantize reaches it through set() (dirty:
     // the targets are worked out again at the next control tick, as for any knob).
-    void note (int key, float velocity)
+    // `id`: the host's note id (-1: none), for its release.
+    void note (int key, float velocity, int32_t id = -1)
     {
         if (knob[ParamId::run] >= 0.5f)
         {
@@ -488,6 +498,7 @@ public:
             return;
         }
         transpose = (float) (key - transposeNote);
+        heldKey = key, heldId = id;
         updateShift();
 #if defined(PSYCHIC_SP16) && defined(__arm__)
         seqCvDirty = true;
@@ -497,6 +508,14 @@ public:
         snapSequenced();
         if (! running())
             strikeLevel (velocity);
+    }
+
+    // A key let go (`key` -1: every key; `id` -1: whichever note it was). The sound and the transposition stay as they
+    // are: it only tells the next state or preset load whether the note that set the transposition is still held.
+    void noteOff (int key, int32_t id = -1)
+    {
+        if ((key < 0 || key == heldKey) && (id < 0 || heldId < 0 || id == heldId))
+            heldKey = heldId = -1;
     }
 
     // The host's silence (a choke, All Sound Off, All Notes Off): both envelopes stop and the VCAs shut, Drone
@@ -513,9 +532,11 @@ public:
 
     // A state or preset was loaded over whatever was sounding: the knobs are where the load put them at once
     // (no easing to them across the next millisecond), and it sounds as loaded: a drone patch drones, as in an
-    // instance that was never silenced.
+    // instance that was never silenced. It starts from the patch as saved, so the transposition a released note left
+    // goes (a note still held keeps its pitch).
     void settle()
     {
+        dropTranspose();
         if (dirty)
             retarget();
         for (int i = 0; i < smoothed; ++i)
@@ -577,15 +598,18 @@ public:
             return;
         }
         // A Play lines the sequences up with the song's place, from bit 1 at the top. A place other than where the last
-        // block ended by under half a step is the host's count drifting from ours (its tempo moved inside the block):
-        // the clocks carry on, so none plays twice and none is lost. Further is a jump, or a loop going round: line up
-        // again, the play heads keeping how far they are from the song's place (after a Reset, an Advance, Bit
-        // Shift 2).
+        // block ended by more than a block and a 64th note (a jump, a loop going round), or on by more than a block
+        // past two clocks (Swing 75 at 1/64), lines them up again, the play heads keeping how far they are from the
+        // song's place (after a Reset, an Advance, Bit Shift 2). Less than that is drift (a tempo change inside the
+        // last block, the host's place off its line), followed as it is: the clocks already played are not played
+        // again (a step back holds them until the song is past them again), one passed is played at once.
         const double moved = std::fabs (beats - position);
         if (! playing)
             relocate (beats, window, true);
-        else if (moved > 0.5 * perFrame && moved >= 0.5 * std::min (grid (0), grid (1)))
+        else if (moved > 0.5 * perFrame && moved >= window * perFrame && (moved > jumpBeats + jumpSlack || passesTwo (beats)))
             relocate (beats, window, false);
+        else if (beats < position)
+            reached = std::max (reached, position); // held: where the clocks got to, for a Clock Div change meanwhile
         playing = true;
         position = beats;
     }
@@ -866,6 +890,18 @@ private:
         return beats / g + 1.0e-9 < clockBeat (c, b) / g ? b - 1 : b; // between the grid line and the late clock
     }
 
+    // Whether going on to `beats` at once would play two of a clock's steps or more on one frame. A clock whose grid
+    // just changed counts from `beats` anyway (regrid).
+    bool passesTwo (double beats) const
+    {
+        if (beats <= position)
+            return false;
+        for (int c = 0; c < (ownClock2() ? 2 : 1); ++c)
+            if (! clocks[c].regridWanted && clockAtOrBefore (c, beats) > clocks[c].last + 1)
+                return true;
+        return false;
+    }
+
     // `fresh`: a Play, which starts the play heads at the song's place itself (offsets cleared).
     void relocate (double beats, double window, bool fresh)
     {
@@ -888,6 +924,7 @@ private:
             clocks[c].regridWanted = false;
         }
         position = beats;
+        reached = -1.0e300;
         if (knob[ParamId::run] < 0.5f) // stopped by Run, the sequences hold their places through the host's moves
             return;
         for (auto& l : lanes)
@@ -921,14 +958,12 @@ private:
         }
     }
 
-    // A grid changed: count clocks on the new one from here, without a burst of them. A clock on this very frame has
-    // not played (a frame's events come before its clocks), so it still does.
+    // A grid changed: count clocks on the new one from here, without a burst of them. A clock due on this frame (in
+    // the last frame's time) has not played (a frame's events come before its clocks), so it still does. From where
+    // the clocks got to: while the place is held behind them, not the place.
     void regrid (int c)
     {
-        int64_t b = clockAtOrBefore (c, position);
-        if ((position - clockBeat (c, b)) / perFrame < clockSlack)
-            --b;
-        clocks[c].last = b;
+        clocks[c].last = clockAtOrBefore (c, std::max (position, reached) - perFrame * (1.0 - clockSlack));
         clocks[c].regridWanted = false;
     }
 
@@ -984,6 +1019,19 @@ private:
         smooth[modPitch] = target[modPitch];
         smooth[foldAt] = target[foldAt];
         smooth[cut] = target[cut];
+    }
+
+    // A load: the transposition of a note no longer held goes.
+    [[gnu::noinline]] void dropTranspose()
+    {
+        if (heldKey >= 0 || transpose == 0.0f)
+            return;
+        transpose = 0.0f;
+        updateShift();
+#if defined(PSYCHIC_SP16) && defined(__arm__)
+        seqCvDirty = true;
+#endif
+        dirty = true;
     }
 
     // Run off with Quantize Unquantized: the note's distance from middle C, in octaves, added to the CVs (0 otherwise).
@@ -1356,6 +1404,7 @@ private:
     }
 
     double rate = 48000.0, perFrame = 0.0, position = 0.0;
+    double reached = -1.0e300; // the furthest place the clocks got to while the place stepped back (a hold); none
     float inner = 96000.0f, invInner = 1.0f / 96000.0f;
     float knob[ParamId::count] {};
     float target[smoothed] {}, smooth[smoothed] {};
@@ -1363,6 +1412,8 @@ private:
     float decay1 = 0.0f, decay2 = 0.0f, attackRate = 1.0f; // the EGs' rates, worked out when `rated`
     bool rated = true;
     float transpose = 0.0f;
+    int heldKey = -1;     // the key that set it, while held (-1: let go), and its note id
+    int32_t heldId = -1;
     float cvShift = 0.0f; // the transposition an Unquantized sequence gets with Run off, in octaves (retarget)
     float laneShift[2] {}; // cvShift plus each CV output's pad bank octaves (retarget)
     int order = 0;

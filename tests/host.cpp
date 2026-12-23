@@ -10,6 +10,7 @@
 #include "../src/engine.h" // the Decimator alone: its impulse delay is measured below (testLatencyTail)
 #include "../src/melodee_screen.h"
 #include "../src/sample_screen.h"
+#include "../src/ui/font.h" // the page's glyphs, to read its text back (testScreenText)
 
 #include <clap/clap.h>
 
@@ -28,6 +29,7 @@
 #include <map>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace
@@ -437,6 +439,9 @@ void testParameters()
     CHECK (a.text ("Mod VCO Freq", 0.0) == "0.16 Hz" && a.text ("Mod VCO Freq", 1.0) == "1.31 kHz");
     CHECK (a.text ("Seq 1 CV 1", 1.0) == "+5.00 V" && a.text ("CV Range 1", 0.2) == "+-1.0 oct");
 }
+
+void deactivate (Instance& a);
+void reactivate (Instance& a);
 
 std::vector<uint8_t> saveState (Instance& a)
 {
@@ -1781,6 +1786,147 @@ void testClockChanges()
     }
 }
 
+// The song's place moved a little while it plays. hdslaveOS's place is not quite a straight line from block to block,
+// and it takes a move of a 64th note or less for no jump: so does Psychic, whatever its Clock Div. Further, back or on,
+// is a jump: the steps from there play as the song reaches them. (Before 0.3.3 a move under half a step was never a
+// jump, so at slow Clock Divs a short loop or a locate back lost the steps it passed again.)
+void testSmallMoves()
+{
+    std::vector<float> l, r;
+    auto clicks = [] (Instance& a, const char* div, Values extra = {}) {
+        auto v = clickPatch (a);
+        v.push_back ({ "Clock Div", a.valueOf ("Clock Div", div) });
+        v.insert (v.end(), extra.begin(), extra.end());
+        a.setup (v);
+    };
+    // Set back across a step while it plays (the place moved by `by` quarters at the block after `at`): past a 64th note
+    // the step plays again when the song reaches it, at every Clock Div; within one it is held.
+    for (const char* div : { "1/2", "1/4", "1/8", "1/16" })
+        for (double by : { 0.03, 0.06, 0.07, 0.12, 0.2 })
+        {
+            Instance a;
+            clicks (a, div);
+            const uint64_t at = (uint64_t) std::ceil (4.02 * 24000.0 / 128.0) * 128; // just past beat 4, a step of each
+            a.render (4 * 24000 + 24000, 128, l, r, [&] (uint64_t f) { return playingFrom (f >= at ? -by : 0.0, 120.0, 48000.0, f); });
+            const auto hits = onsets (l);
+            const long again = 96000 + std::lround (by * 24000.0);
+            const bool replayed = std::any_of (hits.begin(), hits.end(), [&] (long h) { return std::labs (h - again) <= 1; });
+            CHECK (std::find (hits.begin(), hits.end(), 96000L) != hits.end());
+            CHECK (replayed == (by > 0.0625));
+        }
+    // Half notes, the song at beat 4.5 set back to 3.65: the step at beat 4 plays. Quarters, 4.4 to 3.95: the same.
+    struct Back { const char* div; double from, to; };
+    for (const Back b : { Back { "1/2", 4.5, 3.65 }, Back { "1/2", 4.4, 3.65 }, Back { "1/4", 4.4, 3.95 } })
+    {
+        Instance a;
+        clicks (a, b.div);
+        const uint64_t at = (uint64_t) std::ceil (b.from * 24000.0 / 128.0) * 128;
+        a.render ((uint32_t) at + 24000, 128, l, r, [&] (uint64_t f) {
+            return f < at ? playingFrom (0.0, 120.0, 48000.0, f) : playingFrom (b.to, 120.0, 48000.0, f - at);
+        });
+        const auto hits = onsets (l);
+        const long again = (long) at + std::lround ((4.0 - b.to) * 24000.0);
+        CHECK (std::any_of (hits.begin(), hits.end(), [&] (long h) { return std::labs (h - again) <= 1; }));
+    }
+    // A loop no longer than half a step, as hdslaveOS plays it (its end inside a block, told at the next): a step every
+    // time round.
+    struct Loop { const char* div; double beats; };
+    for (const Loop loop : { Loop { "1/2", 1.0 }, Loop { "1/4", 0.5 }, Loop { "1/8", 0.25 } })
+    {
+        Instance a;
+        clicks (a, loop.div);
+        const double perFrame = 125.0 / 60.0 / 48000.0;
+        a.render (128 * 1000, 128, l, r, [&] (uint64_t f) { return Transport { true, 125.0, std::fmod ((double) f * perFrame, loop.beats) }; });
+        const long rounds = (long) std::ceil (128.0 * 1000.0 * perFrame / loop.beats), hits = (long) onsets (l).size();
+        if (debug()) std::printf ("debug loop of %.2f at %s: %ld rounds, %ld hits\n", loop.beats, loop.div, rounds, hits);
+        CHECK (hits == rounds);
+    }
+    // A place told exactly a 64th note behind is no jump, whichever side of it the rounding falls: the step just played is
+    // held, whatever the block before was told.
+    for (double off : { 0.001, -0.001, 0.0013, -0.0007, 0.0002, -0.0019, 0.0, 0.0017 })
+    {
+        Instance a (44100.0);
+        clicks (a, "1/64");
+        const double perFrame = 127.0 / 60.0 / 44100.0;
+        const uint64_t at = (uint64_t) (1.02 / perFrame / 128.0) * 128, blocks = (uint64_t) (2.0 / perFrame / 128.0);
+        a.render ((uint32_t) blocks * 128, 128, l, r, [&] (uint64_t f) {
+            const double before = (double) (at - 128) * perFrame + off;
+            return Transport { true, 127.0, f < at - 128 ? (double) f * perFrame : f < at ? before : before + (double) (f - at + 128) * perFrame - 1.0 / 16.0 };
+        });
+        CHECK (onsets (l).size() == 31);
+    }
+    // A tempo dropped inside a long block (4096 frames, 240 to 140 BPM halfway), told at the next: the count ran on past
+    // beat 2 and stands back before it, by more than a 64th note but less than a block. Drift: beat 2 has played.
+    {
+        Instance a;
+        clicks (a, "1/8");
+        const double block = 4096.0 / 48000.0 / 60.0; // minutes
+        a.render (4096 * 10, 4096, l, r, [&] (uint64_t f) {
+            const double b = (double) (f / 4096);
+            return b < 6 ? Transport { true, 240.0, b * block * 240.0 } : Transport { true, 140.0, (5.5 * 240.0 + (b - 5.5) * 140.0) * block };
+        });
+        const auto hits = onsets (l);
+        CHECK (hits.size() >= 6 && hits[4] == 24000 && hits[5] > 35000); // beats 2 and 2.5
+    }
+    // The place up to 0.002 quarter off its line, block by block; and each block run twice (two tracks play the plug-in:
+    // the second run told a block on, the next block's first a block back). Every step plays once.
+    {
+        const double perFrame = 127.0 / 60.0 / 44100.0, grid = 0.125 / perFrame;
+        std::mt19937 random (7);
+        std::vector<double> off (4096);
+        for (auto& o : off) o = std::uniform_real_distribution<double> (-0.002, 0.002) (random);
+        for (bool twice : { false, true })
+        {
+            Instance a (44100.0);
+            clicks (a, "1/32");
+            a.render (128 * 1500, 128, l, r, [&] (uint64_t f) {
+                const uint64_t b = f / 128;
+                const double place = twice ? (double) (b / 2 + b % 2) * 128.0 * perFrame : std::max (0.0, (double) f * perFrame + off[b]);
+                return Transport { true, 127.0, place };
+            });
+            const auto hits = onsets (l);
+            const auto e = energies (l, hits);
+            const long steps = (long) (128.0 * (twice ? 751 : 1500) / grid - 0.05) + 1;
+            CHECK ((long) hits.size() == steps && *std::max_element (e.begin(), e.end()) < 1.2f * *std::min_element (e.begin(), e.end()));
+        }
+    }
+    // Clock Div (or Clock 2) changed while the place is held just behind a step on both grids: that step does not play
+    // again. The place told `behind` back from the block after beat 1 on, the new grid with it: the output up to the next
+    // step is the same as with the change alone.
+    for (bool second : { false, true })
+        for (double behind : { 0.005, 0.01, 0.03 })
+        {
+            std::vector<float> plain;
+            for (bool held : { false, true })
+            {
+                Instance a;
+                clicks (a, "1/16", second ? Values { { "Bits 1", 0 }, { "Bits 2", 255 }, { "EG Trig Mix", 1.0 }, { "Clock 2", a.valueOf ("Clock 2", "1/16") } } : Values {});
+                const char* name = second ? "Clock 2" : "Clock Div";
+                const uint64_t at = (24000 / 128 + 2) * 128;
+                const double to = a.valueOf (name, "1/8");
+                a.render (34000, 128, held ? l : plain, r,
+                          [&] (uint64_t f) { return playingFrom (held && f >= at ? -behind : 0.0, 120.0, 48000.0, f); },
+                          [&] (uint64_t f, uint32_t, Events& e) { if (f == at) a.set (e, name, to); });
+            }
+            CHECK (l == plain && onsets (l).size() == 5);
+        }
+    // On by less than a 64th note, but past two steps at once (Swing 75 at 1/64: each pair's second step 1/32 of a beat
+    // before the next pair): a jump too, or both would play on one frame. Bits on and off in turn, so the first of the two
+    // passed is on, and the song lands well past the second, which is off: no hit there.
+    {
+        Instance a;
+        clicks (a, "1/64", { { "Swing", 0.75 }, { "Bits 1", 0xaa } });
+        const uint64_t at = 128 * 202; // from beat 1.0773 to 1.131: clock 17 (Swing) is at 1.09375, clock 18 at 1.125
+        a.render (128 * 230, 128, l, r, [&] (uint64_t f) {
+            return f < at ? playingFrom (0.0, 120.0, 48000.0, f) : playingFrom (1.131, 120.0, 48000.0, f - at);
+        });
+        const auto hits = onsets (l);
+        if (debug()) for (long h : hits) std::printf ("debug two steps on: hit %ld (%ld after)\n", h, h - (long) at);
+        CHECK (std::find (hits.begin(), hits.end(), 20250L) != hits.end()); // clock 13 (on), on its frame
+        CHECK (std::none_of (hits.begin(), hits.end(), [&] (long h) { return h >= (long) at && h < (long) at + 256; }));
+    }
+}
+
 void testOffsetsThroughLoops()
 {
     std::vector<float> l, r;
@@ -2523,6 +2669,125 @@ void testUnquantizedKeys()
 // 0.3.0: the drum map. The .clap carries Melodee's drum-map JSON (as a plug-in library has it), so hdslaveOS plays a
 // Psychic track's pads as drums, notes 36-51 whatever the octave, key or scale, and names them: 16 levels, each a name
 // and a note, 36-51 in order.
+// A note played with Run off transposes the sequences, and goes on doing so once released (Run on again too, in the
+// quantized modes). A state or preset loaded then starts from the patch as saved: what the released note left goes. A
+// note still held keeps its pitch.
+void testLoadDropsTransposition()
+{
+    std::vector<float> l, r;
+    Instance names;
+    const double root = 320.0;
+    auto near = [] (double hz, double want) { return std::fabs (hz / want - 1.0) < 0.003; };
+    const Values vco { { "Drone", 1.0 }, { "Bits 1", 1 }, { "Length 1", 1 }, { "VCO Freq", 0.5 }, { "VCO Level", 0.5 }, { "Mod VCO Level", 0.0 },
+                       { "FM Amt", 0.0 }, { "Fold", 0.0 }, { "VCW EG1 Amt", 0.0 }, { "VCO EG1 Amt", 0.0 }, { "Blend", 0.0 }, { "CV Range 1", 1.0 },
+                       { "VCO Seq 1 Amt", 1.0 }, { "Seq 1 CV 1", 0.0 }, { "Run", 0.0 } };
+    auto send = [&] (Instance& a, const std::function<void (Events&)>& what) {
+        a.render (4096, 128, l, r, stopped, [&] (uint64_t at, uint32_t, Events& e) { if (at == 0) what (e); });
+    };
+    auto pitch = [&] (Instance& a) {
+        a.render (20000, 128, l, r, stopped);
+        return frequency (l, 4000, 20000);
+    };
+    using Send = std::function<void (Events&)>;
+    // Every way a key is let go. A silence (CC 120, a choke) shuts the VCAs until a load, so the pitch before it is read
+    // only after the plain releases.
+    struct Release { const char* name; Send send; bool silences; };
+    const std::vector<Release> releases {
+        { "note off", [] (Events& e) { e.note (0, CLAP_EVENT_NOTE_OFF, 36, 0.0); }, false },
+        { "note off, every key", [] (Events& e) { e.note (0, CLAP_EVENT_NOTE_OFF, -1, 0.0); }, false },
+        { "MIDI note off", [] (Events& e) { e.midi (0, 0x80, 36, 64); }, false },
+        { "MIDI note on at 0", [] (Events& e) { e.midi (0, 0x90, 36, 0); }, false },
+        { "choke", [] (Events& e) { e.note (0, CLAP_EVENT_NOTE_CHOKE, 36, 0.0); }, true },
+        { "CC 120", [] (Events& e) { e.midi (0, 0xb0, 120, 0); }, true },
+        { "CC 123", [] (Events& e) { e.midi (0, 0xb0, 123, 0); }, true },
+    };
+    for (const char* mode : { "Chromatic", "Unquantized" })
+        for (const auto& release : releases)
+        {
+            Instance a;
+            auto v = vco;
+            v.push_back ({ "Quantize", names.valueOf ("Quantize", mode) });
+            a.setup (v);
+            const auto saved = saveState (a);
+            CHECK (near (pitch (a), root));
+            send (a, [] (Events& e) { e.note (0, CLAP_EVENT_NOTE_ON, 36, 0.8); });
+            CHECK (near (pitch (a), root / 4.0));
+            // Held: a load keeps its pitch. (Another key let go is not it.)
+            send (a, [] (Events& e) { e.note (0, CLAP_EVENT_NOTE_OFF, 40, 0.0); });
+            CHECK (loadState (a, saved) && near (pitch (a), root / 4.0));
+            // Let go: the pitch stays, until a load.
+            send (a, release.send);
+            if (! release.silences)
+                CHECK (near (pitch (a), root / 4.0));
+            CHECK (loadState (a, saved));
+            const double hz = pitch (a);
+            if (debug()) std::printf ("debug load after %s (%s): %.2f Hz\n", release.name, mode, hz);
+            CHECK (near (hz, root));
+            // The keys play on from there.
+            send (a, [] (Events& e) { e.note (0, CLAP_EVENT_NOTE_ON, 48, 0.8); });
+            CHECK (near (pitch (a), root / 2.0));
+        }
+    // Loaded while not active, where no key is held, whatever was as it stopped.
+    {
+        Instance a;
+        auto v = vco;
+        v.push_back ({ "Quantize", names.valueOf ("Quantize", "Chromatic") });
+        a.setup (v);
+        const auto saved = saveState (a);
+        send (a, [] (Events& e) { e.note (0, CLAP_EVENT_NOTE_ON, 36, 0.8); });
+        deactivate (a);
+        CHECK (loadState (a, saved));
+        reactivate (a);
+        CHECK (near (pitch (a), root));
+    }
+    // Run on again keeps the note's transposition (Chromatic), a page's edit or a knob too; only the load drops it.
+    {
+        Instance a;
+        auto v = vco;
+        v.push_back ({ "Quantize", names.valueOf ("Quantize", "Chromatic") });
+        a.setup (v);
+        a.setup ({ { "Run", 1.0 } });
+        const auto saved = saveState (a);
+        a.setup ({ { "Run", 0.0 } });
+        send (a, [] (Events& e) { e.note (0, CLAP_EVENT_NOTE_ON, 36, 0.8); });
+        send (a, [] (Events& e) { e.note (0, CLAP_EVENT_NOTE_OFF, 36, 0.0); });
+        a.setup ({ { "Run", 1.0 } });
+        a.setup ({ { "Corrupt 2", 0.3 } });
+        const auto* screen = static_cast<const melodee_screen_t*> (a.plugin->get_extension (a.plugin, MELODEE_SCREEN_CLAP));
+        if (screen)
+        {
+            const melodee_screen_input_t push { MELODEE_SCREEN_PUSH, 1, 0 };
+            CHECK (screen->input (a.plugin, &push) && screen->input (a.plugin, &push)); // the cell editor, then SEQ 1's bit 1
+        }
+        CHECK (near (pitch (a), root / 4.0));
+        CHECK (loadState (a, saved) && near (pitch (a), root));
+    }
+    // Every preset, loaded after such a note (hdslaveOS loads while the instrument is active; it is then started afresh
+    // here, for the same phases): the same output to the bit as in an instance that never played one.
+    for (const auto& key : presetKeys)
+    {
+        std::vector<float> heardFresh, heardAfter;
+        for (bool after : { false, true })
+        {
+            Instance a;
+            a.setup ({ { "Run", 0.0 } });
+            if (after)
+            {
+                send (a, [] (Events& e) { e.note (0, CLAP_EVENT_NOTE_ON, 36, 0.8); });
+                send (a, [] (Events& e) { e.note (0, CLAP_EVENT_NOTE_OFF, 36, 0.0); });
+            }
+            else
+                a.render (8192, 128, l, r, stopped);
+            CHECK (a.loadPreset (key.c_str()));
+            a.render (128, 128, l, r, stopped);
+            deactivate (a);
+            reactivate (a);
+            a.render (48000, 128, after ? heardAfter : heardFresh, r, from0);
+        }
+        CHECK (heardFresh == heardAfter);
+    }
+}
+
 void testPadMap (const char* path)
 {
     std::ifstream f (path, std::ios::binary);
@@ -3282,6 +3547,179 @@ void testPageRetryAfterHostValue()
     }
 }
 
+// A page edit and the host's own value (a pot, automation) for the same parameter in one block or flush: the engine and
+// the host end on the same value, whichever of the two the engine took last. The host applies its own as it sends it,
+// and what the plug-in tells it after that. An edit queued behind a page press waits for the transport, so it comes after
+// the host's settings at frame 0 and before those later in the block.
+void testPageEditWithHostValue()
+{
+    enum class How { process, flush, flushNoQueue, inactiveFlush, inactiveFlushNoQueue };
+    struct Case { How how; uint32_t at; bool behindPress; double ends; };
+    for (const Case c : { Case { How::process, 0, false, 5 }, Case { How::process, 50, false, 5 }, Case { How::process, 0, true, 108 },
+                          Case { How::process, 50, true, 5 }, Case { How::flush, 0, false, 5 }, Case { How::flushNoQueue, 0, false, 5 },
+                          Case { How::inactiveFlush, 0, false, 5 }, Case { How::inactiveFlushNoQueue, 0, false, 5 } })
+    {
+        Instance a;
+        const auto* screen = static_cast<const melodee_screen_t*> (a.plugin->get_extension (a.plugin, MELODEE_SCREEN_CLAP));
+        const bool active = c.how == How::process || c.how == How::flush || c.how == How::flushNoQueue;
+        const bool queue = c.how != How::flushNoQueue && c.how != How::inactiveFlushNoQueue;
+        a.setup ({});
+        if (! active)
+            deactivate (a);
+        const auto bits = a.id ("Bits 1");
+        auto input = [&] (uint32_t kind, int v) {
+            const melodee_screen_input_t e { kind, v, 0 };
+            CHECK (screen->input (a.plugin, &e));
+        };
+        if (c.behindPress)
+        {
+            input (MELODEE_SCREEN_WHEEL, -2); // SAVE, pressed; then back to the first cell
+            input (MELODEE_SCREEN_PUSH, 1);
+            input (MELODEE_SCREEN_WHEEL, 2);
+        }
+        input (MELODEE_SCREEN_PUSH, 1); // the cell editor, then SEQ 1's bit 1
+        input (MELODEE_SCREEN_PUSH, 1);
+        CHECK (a.value ("Bits 1") == 108);
+        OutEvents out;
+        std::vector<float> l, r;
+        double shown = -1; // the host's own copy
+        auto call = [&] (bool own) {
+            out.values.clear();
+            auto add = [&] (Events& e) {
+                if (own) e.param (c.at, bits, 5.0), shown = 5.0;
+                e.param (c.at, a.id ("Volume"), 0.5);
+            };
+            if (c.how == How::process)
+                a.render (128, 128, l, r, stopped, [&] (uint64_t, uint32_t, Events& e) { add (e); }, &out);
+            else
+            {
+                Events e;
+                add (e);
+                a.params->flush (a.plugin, &e.in, queue || ! own ? &out.out : nullptr);
+            }
+            for (const auto& v : out.values)
+                if (v.id == bits) shown = v.value;
+        };
+        call (true);
+        CHECK (shown == c.ends && a.value ("Bits 1") == c.ends);
+        call (false);
+        call (false);
+        CHECK (shown == c.ends && a.value ("Bits 1") == c.ends);
+        // The page's next edit is told as ever.
+        input (MELODEE_SCREEN_PUSH, 1);
+        call (false);
+        CHECK (shown == a.value ("Bits 1") && shown == (double) ((int) c.ends ^ 1) && out.of (bits).size() == 1);
+        if (! active)
+            reactivate (a);
+    }
+}
+
+// The MPC page's text, read back from its pixels: every parameter on a card and on its list row, at every value of a
+// stepped one and 40 of a continuous one, the longest texts among them. The list shows the whole name and value. A card
+// is 11 letters by 14: a longer name has a short form (listed here), a longer value loses its spaces, and one mode's
+// name is shortened. Nothing is cut.
+void testScreenText()
+{
+    Instance a;
+    const auto* screen = static_cast<const melodee_screen_t*> (a.plugin->get_extension (a.plugin, MELODEE_SCREEN_CLAP));
+    CHECK (screen);
+    if (! screen) return;
+    const std::map<std::string, std::string> shortNames {
+        { "VCO Seq 1 Amt", "VCO Seq 1" },   { "Mod VCO Freq", "Mod Freq" },    { "Mod VCO EG1 Amt", "Mod EG1 Amt" },
+        { "Mod VCO Seq 2 Amt", "Mod Seq 2" }, { "Mod VCO Level", "Mod Level" }, { "Ring Mod Level", "Ring Level" },
+        { "VCW Seq 1 Amt", "VCW Seq 1" },   { "VCF Seq 2 Amt", "VCF Seq 2" },  { "Write Head 1", "Write 1" },
+        { "Write Head 2", "Write 2" },      { "Mod VCO > Fold", "Mod>Fold" },  { "Mod VCO > Cutoff", "Mod>Cutoff" },
+    };
+    std::vector<uint32_t> pixels (320 * 218);
+    melodee_screen_frame_t canvas {};
+    canvas.width = 320; canvas.height = 218; canvas.stride = 320; canvas.area = MELODEE_SCREEN_PAGE; canvas.pixels = pixels.data(); canvas.time_ms = 1000;
+    for (int k = 0; k < 3; ++k) canvas.pots[k] = -1, canvas.pots_live[k] = 1;
+    auto key = [&] (uint32_t kind, int v) {
+        const melodee_screen_input_t input { kind, v, 0 };
+        screen->input (a.plugin, &input);
+    };
+    // `cells` letters from (x, y), a letter's ten top rows (a card's line is under them) in any of `inks`; ? where a cell
+    // is no letter. Ends trimmed.
+    auto read = [&] (int x, int y, int cells, std::initializer_list<uint32_t> inks) {
+        std::string text;
+        for (int c = 0; c < cells; ++c, x += hdui::font::glyphWidth)
+        {
+            uint8_t rows[10] = {};
+            for (int j = 0; j < 10; ++j)
+                for (int i = 0; i < hdui::font::glyphWidth; ++i)
+                    if (std::find (inks.begin(), inks.end(), pixels[(size_t) ((y + j) * 320 + x + i)]) != inks.end()) rows[j] |= (uint8_t) (1 << i);
+            char found = '?';
+            for (int g = 0; g < (int) std::size (hdui::font::glyphs) && found == '?'; ++g)
+                if (std::memcmp (rows, hdui::font::glyphs[g], sizeof rows) == 0) found = (char) (32 + g);
+            text += found;
+        }
+        const auto from = text.find_first_not_of (' ');
+        return from == std::string::npos ? std::string() : text.substr (from, text.find_last_not_of (' ') - from + 1);
+    };
+    auto packed = [] (std::string t) { t.erase (std::remove (t.begin(), t.end(), ' '), t.end()); return t; };
+    constexpr uint32_t light = 0xfff4f1ff, muted = 0xffbdb6d8, carbon = 0xff211a35, berry = 0xffa20d65;
+    std::map<clap_id, clap_param_info> info;
+    for (uint32_t i = 0; i < a.params->count (a.plugin); ++i)
+    {
+        clap_param_info p {};
+        a.params->get_info (a.plugin, i, &p);
+        info[p.id] = p;
+    }
+    std::map<clap_id, bool> swept, onCard, onRow;
+    size_t longestName = 0, longestValue = 0;
+    key (MELODEE_SCREEN_STEP, 1);
+    for (int page = 0; page < 13; ++page, key (MELODEE_SCREEN_STEP, 1))
+    {
+        key (MELODEE_SCREEN_WHEEL, -100);
+        for (int row = 0; row < 12; ++row, key (MELODEE_SCREEN_WHEEL, 1))
+        {
+            clap_id ids[3];
+            screen->controls (a.plugin, ids);
+            const bool knob = ids[0] != MELODEE_SCREEN_NO_CONTROL; // a button's row has none: its texts are read once
+            if (knob && std::exchange (swept[ids[0]], true)) continue; // the wheel is past the page's last row
+            const auto p = knob ? info[ids[0]] : clap_param_info {};
+            const int steps = ! knob ? 0 : (p.flags & CLAP_PARAM_IS_STEPPED) ? (int) (p.max_value - p.min_value) : 40;
+            for (int k = 0; k <= steps; ++k)
+            {
+                if (knob) a.setup ({ { p.name, p.min_value + (p.max_value - p.min_value) * k / steps } });
+                canvas.time_ms += 100;
+                screen->draw (a.plugin, &canvas);
+                screen->controls (a.plugin, ids);
+                for (int c = 0; c < 3; ++c)
+                {
+                    if (ids[c] == MELODEE_SCREEN_NO_CONTROL) continue;
+                    const std::string full = info[ids[c]].name, value = packed (a.text (full, a.value (full)));
+                    const auto shortened = shortNames.find (full);
+                    const auto cardName = read (5 + 105 * c + 21, 188 + 3, 11, { light }), cardValue = read (5 + 105 * c, 188 + 16, 14, { light });
+                    const bool named = cardName == (shortened == shortNames.end() ? full : shortened->second);
+                    const bool valued = packed (cardValue) == (value == "Quads(Minor3rds)" ? "Quads(m3rds)" : value);
+                    if (debug() && ! (named && valued)) std::printf ("debug card \"%s\" %s: \"%s\" \"%s\"\n", full.c_str(), value.c_str(), cardName.c_str(), cardValue.c_str());
+                    CHECK (named && valued);
+                    onCard[ids[c]] = true;
+                }
+                // The list's rows: the names from x 24, the values up to x 310.
+                for (int i = 0; i < 8; ++i)
+                {
+                    const int y = 42 + 19 + i * 16 + 1; // the list is under the 42-row header
+                    const auto rowName = read (24, y, 17, { light, carbon }), rowValue = read (310 - 18 * 7, y, 18, { muted, berry });
+                    if (rowName.empty()) continue;
+                    const auto it = a.ids.find (rowName);
+                    CHECK (it != a.ids.end());
+                    if (it == a.ids.end()) continue;
+                    const auto value = packed (a.text (rowName, a.value (rowName)));
+                    CHECK (packed (rowValue) == value || rowValue == "PUSH");
+                    onRow[it->second] = true;
+                    longestName = std::max (longestName, rowName.size());
+                    longestValue = std::max (longestValue, rowValue.size());
+                }
+            }
+        }
+    }
+    // Every parameter was seen on its row, every one but the nine buttons on a card, the longest texts among them.
+    CHECK (onRow.size() == info.size() && onCard.size() == info.size() - 9 && swept.size() == onCard.size());
+    CHECK (longestName == 17 && longestValue == 18);
+}
+
 // A page edit the host refused, then a newer value the engine set itself (Bit Shift) that the host takes before the
 // page's retry has gone: the engine's value stands, and the page's older one never follows it. The host refusing
 // Bits 1 only at a block's first frame (in a flush, once) stands in for the exchange being busy as the call began, so
@@ -3684,11 +4122,13 @@ int main (int argc, char** argv)
     testClock2();
     testRouting();
     testClockChanges();
+    testSmallMoves();
     testOffsetsThroughLoops();
     testMidBlockLoop();
     testHostEdges();
     testStepPads();
     testUnquantizedKeys();
+    testLoadDropsTransposition();
     testPadMap (argv[1]);
     testDrumBanks();
     testScreen();
@@ -3701,6 +4141,8 @@ int main (int argc, char** argv)
     testScreenReportRetry();
     testScreenReportSuperseded();
     testPageRetryAfterHostValue();
+    testPageEditWithHostValue();
+    testScreenText();
     testEngineSupersedesPageEdit();
     testReleaseBeforeNextPress();
     testInactiveLoadFlushSave();

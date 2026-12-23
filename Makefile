@@ -31,7 +31,7 @@ $(OUT)/Psychic.clap: $(SOURCES) $(HEADERS) src/exports.map Makefile
 	@mkdir -p $(OUT)
 	$(CXX) $(CXXFLAGS) $(SOURCES) $(LDFLAGS) -o $@
 
-$(OUT)/host: tests/host.cpp tests/wav.h src/melodee_screen.h src/sample_screen.h src/engine.h src/params.h Makefile
+$(OUT)/host: tests/host.cpp tests/wav.h src/melodee_screen.h src/sample_screen.h src/ui/font.h src/engine.h src/params.h Makefile
 	@mkdir -p $(OUT)
 	$(CXX) -std=c++17 -O2 $(WARN) -Ithird_party/clap/include tests/host.cpp -ldl -pthread -o $@
 
@@ -86,7 +86,7 @@ $(OUT)/preview/data/driftos/Plugins/Psychic.clap: $(SP16_SOURCES) $(SP16_HEADERS
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) $(SP16_FLAGS) $(SP16_SOURCES) $(LDFLAGS) -o $@
 
-$(OUT)/sp16/host: tests/host.cpp tests/wav.h src/melodee_screen.h src/engine.h src/params.h Makefile
+$(OUT)/sp16/host: tests/host.cpp tests/wav.h src/melodee_screen.h src/ui/font.h src/engine.h src/params.h Makefile
 	@mkdir -p $(@D)
 	$(SP16_CXX) $(SP16_TEST_FLAGS) tests/host.cpp -static-libstdc++ -static-libgcc -ldl -pthread -o $@
 

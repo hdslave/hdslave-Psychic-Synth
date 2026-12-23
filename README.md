@@ -31,6 +31,9 @@ Version 0.3.3. Not yet run on the MPC: it is checked in Melodee's build image an
 (`clap_check`), but nobody has played it on the device yet. The 0.3.0 drum map and banks (below) have not been tried
 on the device either. 0.3.2 fixes state/preset sync across inactive and active `paramsFlush`, synchronizes audio-thread
 state handoff, guards null output buffers and clears `constant_mask`; 0.3.1 kept refused reports for desktop hosts.
+Besides the MUTE and ERASE keys (below), 0.3.3 fixes a released Run-off note transposing every preset loaded after it,
+steps lost to short loops and locates at slow Clock Divs, the host left showing a page's older value when it set the
+same parameter in that block, and names and values cut on the page's cards.
 
 ## Donate
 
@@ -62,6 +65,8 @@ Since 0.3.3 the MPC's **MUTE** key toggles the gate of the cell in hand, on the 
 clears its gate and voltage. Psychic takes the two keys only while a cell is in hand, on a host that offers them
 (hdslaveOS, Melodee 1.1). Not yet run on the MPC.
 **Plus** opens the parameter pages. Use **Minus/Plus** to move between groups and hold **Shift** for the control guide.
+The list shows each name and value whole; a knob's card has room for 11 letters and 14, so there the longest are shorter
+(Mod VCO > Cutoff is Mod>Cutoff).
 
 The custom screen uses `melodee.screen/1` on Melodee 0.7 and hdslaveOS based on it. Open Edit on the plug-in track or select PANEL on Stage. The SDK is by Kerem Kiliç (Ellic Studio).
 The bitmap typeface is Departure Mono. [Font license](licenses/OFL-departure-mono.txt)
@@ -189,12 +194,13 @@ The public CLAP parameter names and their panel equivalents are listed below.
   once.
 - **Run off (the sequencer off): every key plays its own note, exactly as in 0.2.6.** There are no banks. As on the
   panel, the note transposes the quantized sequences by its distance from middle C (60), and the transposition holds
-  until the next note. It also fires both envelopes at its velocity, so Psychic plays like a mono synth. Bank B's pad 1
+  until the next note, or until a preset or a state is loaded once the key is let go: that starts from the patch as
+  saved (since 0.3.3). It also fires both envelopes at its velocity, so Psychic plays like a mono synth. Bank B's pad 1
   (key 52) is 16 semitones above pad A01 (36), as an outside keyboard or a recorded note plays it. This holds
   Unquantized too: there the note's distance from middle C is added to the CV as it is, so pads 1, 2 and 13 (notes
   36, 37 and 48) play a semitone and an octave apart, with VCO Seq 1 Amt at QTZ.
 - Switching Run on keeps the last Run-off note's transposition for the quantized modes, and for when Run goes off
-  again. Unquantized ignores it while Run is on, as on the panel.
+  again, until a preset or a state is loaded. Unquantized ignores it while Run is on, as on the panel.
 - What 0.3.0 replaced: before it, with Run on, the notes outside 36–51 transposed the sequences (and fired the
   envelopes while stopped). Now they are step pads of the other banks, so with Run on only a note played with Run off
   transposes. Run off is unchanged.
@@ -232,8 +238,10 @@ The test build renders each preset as `build/demo-<key>.wav` to listen to.
   it is not played again; the sequences just line up with it. If a sequence's bit was off where the count had run on
   to (a ring that does not divide the loop) and is on at the loop's first step, that step sounds at the start of the
   next block, at its full level with every sequence on there, as loud as on the first pass.
-- A host whose count drifts from Psychic's (its tempo moving inside a block) is followed without a jump: every step
-  plays once. Tempos past 1000 BPM are taken as 1000.
+- A place off Psychic's count by a 64th note or less, or by less than a block, is no jump but the host's count drifting
+  (its tempo moving inside a block): it is followed, and every step plays once. Further is a jump, at every Clock Div:
+  up to 0.3.2 it took half a step, so at 1/2 a one-beat loop or a short locate back lost steps. Tempos past 1000 BPM
+  are taken as 1000.
 - Settings the host sends on Play's own frame are in place for Play. Buttons sent then (a Reset, say) act after Play
   has placed the heads, so they stick.
 - Run off: the host plays but the sequences hold where they are and stay silent. Advance and Trigger work as on the
@@ -294,6 +302,7 @@ tools/bench.sh      # instruction counts for worst, typical, turning and stopped
 
 The tests load the plug-in through the CLAP API and check:
 
+- every parameter's name and value on its card and list row, read back from the page's pixels, none cut;
 - screen painting, playhead positions, hardware bindings, cell edits, snapshot recall and expired button presses;
 
 - the description, ports and every parameter's range, text and default (the patterns' `X.XX....`, QTZ, LP/BP, the
@@ -305,6 +314,9 @@ The tests load the plug-in through the CLAP API and check:
   in 128, 256 and 512-frame blocks) and absurd tempos;
 - Clock Div changed on a step's frame (that step plays), and on Clock 2's step (Clock 2 untouched); a state loaded
   between two blocks with a step on the next one's first frame;
+- the place moved back by 0.03 to 0.2 of a quarter at four Clock Divs (over a 64th note the step plays again, under it
+  is held), by exactly a 64th, off its line by up to 0.002, each block run twice; loops of half a step; a Clock Div or
+  Clock 2 changed while the place is held; a tempo dropped inside a 4096-frame block; two Swing steps passed at once;
 - what Reset and Bit Shift 2 did, kept through a two-bar loop; Run off and on; Lengths and Chain Seq changed while
   playing, the heads past the ring's end;
 - Drone switched on, the same whatever the block size; notes and Reset on Play's and Stop's frames; notes in the MIDI
@@ -330,6 +342,8 @@ The tests load the plug-in through the CLAP API and check:
   transposition scaled below QTZ and on SEQ 2's Mod VCO; with Run on, notes outside the pads still leaving the pitch and
   pads untransposed; Run switched over a held transposition (it goes and comes back), and on a note's frame (settings
   first); the same output at every block size;
+- a state loaded after a Run-off note was let go (every way a host lets go of one) sounding untransposed, one still held
+  keeping its pitch, and every preset after one the same to the bit as without it;
 - the drum map (0.3.0): in the binary, 16 levels named and on notes 36–51 in order; the banks with Run on: pad 1 of
   banks A–D, past D and below A measured (an octave a bank, at most three up and two down), pads of banks B, C and D an
   octave, two and three above bank A's, SEQ 2's bank pad only moving SEQ 2, chained to both, Unquantized, two pads on
@@ -359,8 +373,8 @@ The tests load the plug-in through the CLAP API and check:
   goes first, at frame 0, before that call's own events, so a press there gets a release of its own (two presses, two
   releases, even when the kept one is refused again), and resent it never presses again. Kept values go after the
   call's events, and the latest wins: a value the host sets, even in that call, is not echoed, nor followed by a page
-  edit it refused before, and neither is a newer value the engine set (a page edit after either is sent). A button
-  pressed in a flush while inactive acts as before and reports its release; a flush with no output queue while
+  edit it refused before or one made just before it in that call, and neither is a newer value the engine set (a page
+  edit after either is sent). A button pressed in a flush while inactive acts as before and reports its release; a flush with no output queue while
   inactive keeps what it holds and asks for no flush;
 - Clock 2's triplets against Clock 1, with their meeting accents;
 - routing: Order and Blend (each path the same to the bit where it should be), Fold clean at 0, Noise Tone and Drone;
@@ -382,16 +396,18 @@ moves the 23 scenarios that send a key outside 36–51 while Run is on, and no o
 random-0 at three block sizes (key 64), both notes scenarios, three step-pad scenarios (not the Run-off one) and both
 Unquantized keyboard scenarios (keys during their Run-on stretch). A build that logs such keys finds exactly these 23.
 The other 36 match 0.2.6. Four bank scenarios are new. The Run-off one (keys across every bank) renders the same on
-0.2.6 to the bit. Version 0.3.1 (refused reports kept) and version 0.3.2 (state/flush sync and output buffer guards) leave all 63 fingerprints as they were.
+0.2.6 to the bit. Version 0.3.1 (refused reports kept), version 0.3.2 (state/flush sync and output buffer
+guards) and version 0.3.3 leave all 63 fingerprints as they were: no scenario loads a patch after a note, or moves the song where the old and new jump rules differ.
 
 ## Build for SP-16
 
 Version **0.3.2-sp16.2** is the edition for the SP-16 running DriftOS (32-bit ARM Linux, Cortex-A9).
 It is built from these sources with `PSYCHIC_SP16` defined. The engine, the CLAP id, the parameters (ids, ranges and
-choices), the presets and the state format are those of 0.3.2, so a state saved by one edition loads in the other. The
+choices), the presets and the state format are those of 0.3.2, so a state saved by one edition loads in the other.
+Built from the sources as they are now, it also has 0.3.3's fixes to the notes, jumps and reports the two share. The
 define adds the SP-16 page (`org.sixteen.screen/2`, and `/1` for older hosts), twelve `clap.remote-controls` pages
 for the encoders, a timer for the page's animation, and the ARM flush-to-zero setting. Nothing in the MPC build
-changes with it: `build/Psychic.clap` stays at 0.3.2. The [SP-16 control guide](docs/control-guides/sp16/README.md)
+changes with it. The [SP-16 control guide](docs/control-guides/sp16/README.md)
 shows the page.
 
 Not yet run on an SP-16. It is checked under qemu-arm in the `sp16-toolchain:gcc11-egl` image and by the sp16plugins

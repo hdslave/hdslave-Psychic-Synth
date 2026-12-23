@@ -81,6 +81,36 @@ void shortValue (uint32_t id, float value, char (&text)[48])
         formatParam (p, value, text, sizeof (text));
 }
 
+// A card holds 11 letters of a name beside its K and 14 of a value: these are the shorter forms it draws whole. Only the
+// card's: the list has room for the parameter's own name and text, which the host stores and reads.
+constexpr int cardName = 11, cardValue = 14;
+struct Short { uint32_t id; const char* name; };
+constexpr Short shortNames[] = {
+    { ParamId::vcoSeq1Amt, "VCO Seq 1" },    { ParamId::modFreq, "Mod Freq" },       { ParamId::modEg1Amt, "Mod EG1 Amt" },
+    { ParamId::modSeq2Amt, "Mod Seq 2" },    { ParamId::modLevel, "Mod Level" },     { ParamId::ringLevel, "Ring Level" },
+    { ParamId::vcwSeq1Amt, "VCW Seq 1" },    { ParamId::vcfSeq2Amt, "VCF Seq 2" },   { ParamId::writeHead1, "Write 1" },
+    { ParamId::writeHead2, "Write 2" },      { ParamId::modFold, "Mod>Fold" },       { ParamId::modCutoff, "Mod>Cutoff" },
+};
+const char* nameOnCard (const Param& p)
+{
+    for (const auto& s : shortNames)
+        if (s.id == p.id) return s.name;
+    return p.name;
+}
+// "VCW 90 / VCF 10" as "VCW 90/VCF 10", the longest quantizer mode in its own short form.
+void valueOnCard (uint32_t id, float value, char (&text)[48])
+{
+    shortValue (id, value, text);
+    if (std::strlen (text) <= size_t (cardValue)) return;
+    if (id == ParamId::quantize)
+        std::snprintf (text, sizeof (text), "Quads (m3rds)");
+    else if (char* slash = std::strstr (text, " / "))
+    {
+        *slash = '/';
+        std::memmove (slash + 1, slash + 3, std::strlen (slash + 3) + 1);
+    }
+}
+
 // A band's centre is the stored voltage. Join adjacent frames at their mid-voltage.
 // The two reflective ridges print more brightly when a gate is open.
 constexpr Ink negative[] = {0xff17152b, 0xff211b36, 0xff2d2548, 0xff3a315d, 0xff4d4275, 0xff625495,
@@ -566,11 +596,11 @@ void Screen::footer (Raster& r) const
         const Param& p = parameter (bindings[k]);
         const char* const home[] = {"CORRUPT A", "CORRUPT B", "CLOCK DIV"};
         const char* const cell[] = {"STEP CV", "LENGTH", "CORRUPT"};
-        std::snprintf (label, sizeof (label), "%.11s", group ? p.name : inspector ? cell[k] : home[k]);
+        std::snprintf (label, sizeof (label), "%.*s", cardName, group ? nameOnCard (p) : inspector ? cell[k] : home[k]);
         r.text (x + 21, 3, label, light);
         char text[48];
-        shortValue (p.id, live[p.id], text);
-        text[14] = 0;
+        valueOnCard (p.id, live[p.id], text);
+        text[cardValue] = 0;
         r.text (x, 16, text, light);
         constexpr int width = 95;
         const float norm = (live[p.id] - p.min) / (p.max - p.min);
