@@ -285,7 +285,7 @@ half-band FIR. Instructions a 128-frame block takes, from `tools/bench.sh` (call
 | Everything busy (Drone, FM, ring, noise, folding moved by EG1 and the Mod VCO, resonance, both sequencers corrupting on their own clocks) | about 86,000 | 1.8 % |
 | The default patch at 1/16 with a little Corrupt | about 84,000 | 1.8 % |
 | The same with two knobs turning all the time (Cutoff and Fold every 16 frames) | about 96,000 | 2.0 % |
-| Stopped | about 800 | 0.02 % |
+| Stopped | about 840 | 0.02 % |
 
 While both envelopes are idle and the VCAs closed, the oscillators and filter are skipped. A knob's change is worked
 out every 8 frames; the envelopes' and Noise Tone's rates (which need `exp` and `pow`) only when those knobs move. The real share on the MPC
