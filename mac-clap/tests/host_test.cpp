@@ -8,7 +8,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
+#include <random>
 #include <set>
 #include <string>
 #include <vector>
@@ -248,14 +250,40 @@ const clap_host_t host { CLAP_VERSION, nullptr, "report test", "hdslave", "", "1
 
 struct In
 {
-    std::vector<clap_event_param_value_t> list;
+    union Any
+    {
+        clap_event_header_t header;
+        clap_event_param_value_t param;
+        clap_event_note_t note;
+        clap_event_midi_t midi;
+    };
+    std::vector<Any> list;
     void param (uint32_t time, clap_id id, double value)
     {
-        clap_event_param_value_t e {};
-        e.header = { sizeof (e), time, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE, 0 };
-        e.param_id = id;
-        e.note_id = e.port_index = e.channel = e.key = -1;
-        e.value = value;
+        Any e {};
+        e.param = {};
+        e.param.header = { sizeof (e.param), time, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE, 0 };
+        e.param.param_id = id;
+        e.param.note_id = e.param.port_index = e.param.channel = e.param.key = -1;
+        e.param.value = value;
+        list.push_back (e);
+    }
+    void note (uint16_t type, int16_t key)
+    {
+        Any e {};
+        e.note = {};
+        e.note.header = { sizeof (e.note), 0, CLAP_CORE_EVENT_SPACE_ID, type, 0 };
+        e.note.note_id = -1;
+        e.note.key = key;
+        e.note.velocity = 0.8;
+        list.push_back (e);
+    }
+    void midi (uint8_t status, uint8_t a, uint8_t b, uint32_t time = 0)
+    {
+        Any e {};
+        e.midi = {};
+        e.midi.header = { sizeof (e.midi), time, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, 0 };
+        e.midi.data[0] = status, e.midi.data[1] = a, e.midi.data[2] = b;
         list.push_back (e);
     }
     static uint32_t CLAP_ABI size (const clap_input_events_t* l) { return uint32_t (static_cast<const In*> (l->ctx)->list.size()); }
@@ -313,6 +341,7 @@ struct Inner
     const clap_plugin_t* plugin = nullptr;
     const clap_plugin_params_t* params = nullptr;
     const melodee_screen_t* screen = nullptr;
+    const clap_plugin_state_t* state = nullptr;
     std::map<std::string, clap_id> ids;
     bool active = false;
     explicit Inner (const clap_plugin_factory_t* f)
@@ -321,6 +350,7 @@ struct Inner
         RCHECK (plugin && plugin->init (plugin));
         params = static_cast<const clap_plugin_params_t*> (plugin->get_extension (plugin, CLAP_EXT_PARAMS));
         screen = static_cast<const melodee_screen_t*> (plugin->get_extension (plugin, MELODEE_SCREEN_CLAP));
+        state = static_cast<const clap_plugin_state_t*> (plugin->get_extension (plugin, CLAP_EXT_STATE));
         for (uint32_t i = 0; i < params->count (plugin); ++i)
         {
             clap_param_info_t info {};
@@ -370,6 +400,61 @@ struct Inner
         p.in_events = &in.events;
         p.out_events = &out.list;
         RCHECK (plugin->process (plugin, &p) != CLAP_PROCESS_ERROR);
+    }
+    // `frames` in blocks of 128, the left side; the song's place asked for at each block (below 0: stopped), 120 BPM.
+    using Place = std::function<double (uint64_t)>;
+    using Events = std::function<void (uint64_t, In&)>;
+    std::vector<float> play (uint32_t frames, const Place& place, const Events& events = {})
+    {
+        std::vector<float> l (frames), r (frames);
+        for (uint32_t at = 0; at + 128 <= frames; at += 128)
+        {
+            In in;
+            Out ignored;
+            if (events) events (at, in);
+            const double beats = place (at);
+            clap_event_transport_t t {};
+            t.header = { sizeof (t), 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_TRANSPORT, 0 };
+            t.flags = CLAP_TRANSPORT_HAS_TEMPO | CLAP_TRANSPORT_HAS_BEATS_TIMELINE | (beats >= 0.0 ? CLAP_TRANSPORT_IS_PLAYING : 0);
+            t.tempo = 120.0;
+            t.song_pos_beats = (clap_beattime) std::llround (std::max (0.0, beats) * (double) CLAP_BEATTIME_FACTOR);
+            float* outs[2] = { l.data() + at, r.data() + at };
+            clap_audio_buffer_t buffer { outs, nullptr, 2, 0, 0 };
+            clap_process_t p {};
+            p.frames_count = 128;
+            p.transport = &t;
+            p.audio_outputs = &buffer;
+            p.audio_outputs_count = 1;
+            p.in_events = &in.events;
+            p.out_events = &ignored.list;
+            RCHECK (plugin->process (plugin, &p) != CLAP_PROCESS_ERROR);
+        }
+        return l;
+    }
+    std::vector<float> stopped (uint32_t frames, const std::function<void (In&)>& first = {})
+    {
+        return play (frames, [] (uint64_t) { return -1.0; }, [&] (uint64_t at, In& in) { if (at == 0 && first) first (in); });
+    }
+    void setup (const std::vector<std::pair<const char*, double>>& values)
+    {
+        In in;
+        Out ignored;
+        for (const auto& v : values) in.param (0, id (v.first), v.second);
+        block (in, ignored);
+    }
+    double valueOf (const char* name, const char* text)
+    {
+        double v = 0.0;
+        RCHECK (params->text_to_value (plugin, id (name), text, &v));
+        return v;
+    }
+    // The state as it is, loaded again.
+    void reload()
+    {
+        MemStream m;
+        const clap_ostream_t os { &m, MemStream::write };
+        const clap_istream_t is { &m, MemStream::read };
+        RCHECK (state->save (plugin, &os) && state->load (plugin, &is));
     }
     void flush (In* in, Out* out) { params->flush (plugin, in ? &in->events : nullptr, out ? &out->list : nullptr); }
     bool input (uint32_t kind)
@@ -722,7 +807,323 @@ void releaseBeforeNextPress (const clap_plugin_factory_t* f)
     }
 }
 
-bool run (const clap_plugin_entry_t* inner)
+// A page edit and the host's own value (automation) for the same parameter in one block or flush: the engine and the
+// host end on the same value. The host applies its own as it sends it, and what the plug-in tells it after that.
+void pageEditWithHostValue (const clap_plugin_factory_t* f)
+{
+    struct Case { bool process, active; uint32_t at; bool behindPress; double ends; };
+    for (const Case c : { Case { true, true, 0, false, 5 }, Case { true, true, 50, false, 5 }, Case { true, true, 0, true, 108 },
+                          Case { true, true, 50, true, 5 }, Case { false, true, 0, false, 5 }, Case { false, false, 0, false, 5 } })
+    {
+        Inner a (f);
+        In none;
+        Out ignored;
+        a.block (none, ignored);
+        if (! c.active) a.deactivate();
+        const clap_id bits = a.id ("Bits 1");
+        auto input = [&] (uint32_t kind, int v) {
+            const melodee_screen_input_t e { kind, v, 0 };
+            RCHECK (a.screen->input (a.plugin, &e));
+        };
+        if (c.behindPress)
+        {
+            input (MELODEE_SCREEN_WHEEL, -2); // SAVE, pressed; then back to the first cell
+            input (MELODEE_SCREEN_PUSH, 1);
+            input (MELODEE_SCREEN_WHEEL, 2);
+        }
+        input (MELODEE_SCREEN_PUSH, 1); // the cell editor, then SEQ 1's bit 1
+        input (MELODEE_SCREEN_PUSH, 1);
+        RCHECK (a.value ("Bits 1") == 108);
+        double shown = -1.0; // the host's own copy
+        size_t told = 0;
+        auto call = [&] (bool own) {
+            In in;
+            Out out;
+            if (own) in.param (c.at, bits, 5.0), shown = 5.0;
+            if (c.process) a.block (in, out);
+            else a.flush (&in, &out);
+            const auto heard = out.of (bits);
+            told = heard.size();
+            if (told) shown = heard.back();
+        };
+        call (true);
+        RCHECK (shown == c.ends && a.value ("Bits 1") == c.ends);
+        call (false);
+        RCHECK (shown == c.ends && a.value ("Bits 1") == c.ends);
+        input (MELODEE_SCREEN_PUSH, 1); // the page's next edit is told as ever
+        call (false);
+        RCHECK (told == 1 && shown == a.value ("Bits 1") && shown != c.ends);
+    }
+}
+
+// Frames where a hit starts: the first nonzero frame after exact silence.
+std::vector<long> onsets (const std::vector<float>& x)
+{
+    std::vector<long> found;
+    long silent = 96;
+    for (size_t i = 0; i < x.size(); ++i)
+        if (x[i] == 0.0f) ++silent;
+        else
+        {
+            if (silent >= 96) found.push_back ((long) i);
+            silent = 0;
+        }
+    return found;
+}
+bool hitAt (const std::vector<long>& hits, long frame)
+{
+    return std::any_of (hits.begin(), hits.end(), [=] (long h) { return std::labs (h - frame) <= 1; });
+}
+
+// The song's place moved a little while it plays: a 64th note or less is no jump, whatever the Clock Div (a step passed
+// is not played again); further is one, back or on: the steps from there play as the song reaches them.
+void smallMoves (const clap_plugin_factory_t* f)
+{
+    auto clicks = [] (Inner& a, const char* div) {
+        a.setup ({ { "VCO Freq", 1.0 }, { "VCO Level", 0.5 }, { "Mod VCO Level", 0.0 }, { "Ring Mod Level", 0.0 }, { "Noise Level", 0.0 },
+                   { "FM Amt", 0.0 }, { "Fold", 0.0 }, { "VCW EG1 Amt", 0.0 }, { "VCF EG1 Amt", 0.0 }, { "VCO EG1 Amt", 0.0 },
+                   { "Cutoff", 1.0 }, { "EG2 Decay", 0.0 }, { "EG1 Decay", 0.0 }, { "EG Trig Mix", 0.0 }, { "CV Range 1", 0.0 },
+                   { "CV Range 2", 0.0 }, { "Bits 1", 255 }, { "Clock Div", a.valueOf ("Clock Div", div) }, { "Volume", 0.6 } });
+    };
+    const double beat = 24000.0;
+    // Set back just past beat 4, a step of each Clock Div.
+    for (const char* div : { "1/2", "1/4", "1/8", "1/16" })
+        for (double by : { 0.03, 0.06, 0.07, 0.12, 0.2 })
+        {
+            Inner a (f);
+            clicks (a, div);
+            const uint64_t at = (uint64_t) std::ceil (4.02 * beat / 128.0) * 128;
+            const auto hits = onsets (a.play (128 * 940, [&] (uint64_t n) { return (double) n / beat - (n >= at ? by : 0.0); }));
+            RCHECK (hitAt (hits, 96000) && hitAt (hits, 96000 + std::lround (by * beat)) == (by > 0.0625));
+        }
+    // A loop no longer than half a step: a step every time round.
+    struct Loop { const char* div; double beats; };
+    for (const Loop loop : { Loop { "1/2", 1.0 }, Loop { "1/4", 0.5 }, Loop { "1/8", 0.25 } })
+    {
+        Inner a (f);
+        clicks (a, loop.div);
+        const auto hits = onsets (a.play (128 * 1000, [&] (uint64_t n) { return std::fmod ((double) n / beat, loop.beats); }));
+        RCHECK ((long) hits.size() == (long) std::ceil (128.0 * 1000.0 / beat / loop.beats));
+    }
+    // The place up to 0.002 of a quarter off its line, block by block: every step plays once.
+    {
+        std::mt19937 random (7);
+        std::vector<double> off (1500);
+        for (auto& o : off) o = std::uniform_real_distribution<double> (-0.002, 0.002) (random);
+        Inner a (f);
+        clicks (a, "1/32");
+        const auto hits = onsets (a.play (128 * 1490, [&] (uint64_t n) { return std::max (0.0, (double) n / beat + off[n / 128]); }));
+        RCHECK (hits.size() == 64);
+    }
+    // Clock Div changed while the place is held just behind a step on both grids: that step does not play again.
+    for (double behind : { 0.005, 0.01, 0.03 })
+    {
+        std::vector<float> plain;
+        for (bool held : { false, true })
+        {
+            Inner a (f);
+            clicks (a, "1/16");
+            const uint64_t at = (24000 / 128 + 2) * 128;
+            const double to = a.valueOf ("Clock Div", "1/8");
+            const auto l = a.play (128 * 265, [&] (uint64_t n) { return (double) n / beat - (held && n >= at ? behind : 0.0); },
+                                   [&] (uint64_t n, In& in) { if (n == at) in.param (0, a.id ("Clock Div"), to); });
+            RCHECK (onsets (l).size() == 5);
+            if (held) RCHECK (l == plain);
+            else plain = l;
+        }
+    }
+}
+
+// A note transposes the sequences, and goes on doing so once let go. A state loaded then starts from the patch as saved:
+// what a released note left goes. A note still held keeps its pitch, and rings out at it to the bit as with no load;
+// what sounds after it (at once, with Drone, which has no end to ring out to) plays the patch as loaded.
+void loadDropsTransposition (const clap_plugin_factory_t* f)
+{
+    const double root = 320.0;
+    auto frequency = [] (const std::vector<float>& x, size_t from) {
+        double first = -1.0, last = -1.0;
+        long periods = -1;
+        for (size_t i = from + 1; i < x.size(); ++i)
+            if (x[i - 1] <= 0.0f && x[i] > 0.0f)
+            {
+                last = (double) (i - 1) + (double) x[i - 1] / ((double) x[i - 1] - (double) x[i]);
+                if (first < 0.0) first = last;
+                ++periods;
+            }
+        return periods > 0 ? periods * 48000.0 / (last - first) : 0.0;
+    };
+    auto near = [] (double hz, double want) { return std::fabs (hz / want - 1.0) < 0.01; };
+    auto patch = [] (Inner& a, double drone, double decay) {
+        a.setup ({ { "Drone", drone }, { "EG2 Decay", decay }, { "Bits 1", 1 }, { "Length 1", 1 }, { "Bits 2", 0 }, { "EG Trig Mix", 0.0 },
+                   { "VCO Freq", 0.5 }, { "VCO Level", 0.5 }, { "Mod VCO Level", 0.0 }, { "Ring Mod Level", 0.0 }, { "Noise Level", 0.0 },
+                   { "FM Amt", 0.0 }, { "Fold", 0.0 }, { "VCW EG1 Amt", 0.0 }, { "VCO EG1 Amt", 0.0 }, { "Blend", 0.0 }, { "CV Range 1", 1.0 },
+                   { "VCO Seq 1 Amt", 1.0 }, { "Seq 1 CV 1", 0.0 }, { "Run", 0.0 }, { "Quantize", a.valueOf ("Quantize", "Chromatic") } });
+    };
+    auto pitch = [&] (Inner& a) { return frequency (a.stopped (128 * 100), 4000); };
+    using Send = std::function<void (In&)>;
+    const std::vector<Send> releases {
+        [] (In& in) { in.note (CLAP_EVENT_NOTE_OFF, 36); }, [] (In& in) { in.note (CLAP_EVENT_NOTE_OFF, -1); },
+        [] (In& in) { in.note (CLAP_EVENT_NOTE_CHOKE, 36); }, [] (In& in) { in.midi (0x80, 36, 64); }, [] (In& in) { in.midi (0x90, 36, 0); },
+        [] (In& in) { in.midi (0xb0, 120, 0); }, [] (In& in) { in.midi (0xb0, 123, 0); } };
+    // Drone, the key let go before the load, or loaded over while held.
+    for (const auto& release : releases)
+        for (bool under : { false, true })
+        {
+            Inner a (f);
+            patch (a, 1.0, 0.9); // still ringing at the release: Drone alone ends the transposition there
+            RCHECK (near (pitch (a), root));
+            a.stopped (1280, [] (In& in) { in.note (CLAP_EVENT_NOTE_ON, 36); });
+            a.stopped (1280, [] (In& in) { in.note (CLAP_EVENT_NOTE_OFF, 40); }); // another key let go is not it
+            if (under) a.reload();
+            RCHECK (near (pitch (a), root / 4.0));
+            a.stopped (1280, release);
+            RCHECK (near (pitch (a), under ? root : root / 4.0));
+            a.reload();
+            RCHECK (near (pitch (a), root));
+            a.stopped (1280, [] (In& in) { in.note (CLAP_EVENT_NOTE_ON, 48); }); // the keys play on from there
+            RCHECK (near (pitch (a), root / 2.0));
+        }
+    // On the envelope: loaded under the held note, which rings out as it was.
+    struct Next { const char* name; double value; bool plays; };
+    for (const Next next : { Next { "Trigger", 1.0, false }, Next { "Drone", 1.0, false }, Next { "Run", 1.0, true } })
+        for (double decay : { 0.9, 0.3 }) // still ringing when the next thing sounds, or over
+        {
+            std::vector<float> rung[2];
+            for (int loaded = 0; loaded < 2; ++loaded)
+            {
+                Inner a (f);
+                patch (a, 0.0, decay);
+                a.stopped (4096, [] (In& in) { in.note (CLAP_EVENT_NOTE_ON, 36); });
+                if (loaded) a.reload();
+                a.stopped (4096);
+                rung[loaded] = a.stopped (decay > 0.5 ? 128 * 188 : 128 * 750, [] (In& in) { in.note (CLAP_EVENT_NOTE_OFF, 36); });
+                a.setup ({ { "EG2 Decay", 0.9 } }); // long enough to measure
+                const auto l = a.play (128 * 48, [&] (uint64_t n) { return next.plays ? (double) n / 24000.0 : -1.0; },
+                                       [&] (uint64_t n, In& in) { if (n == 0) in.param (0, a.id (next.name), next.value); });
+                RCHECK (near (frequency (l, 2000), loaded ? root : root / 4.0));
+            }
+            RCHECK (rung[0] == rung[1]);
+        }
+}
+
+// The desktop panel's own edit (a knob dragged) and the host's value for the same parameter in one call. The panel's
+// goes in at frame 0, after the host's own events there, so the host's value later in the call is the last the plug-in
+// takes: the panel's older one is not told. Drags the first control found on the panel that moves a parameter.
+void panelEditWithHostValue (const clap_plugin_factory_t* f)
+{
+    struct Panel
+    {
+        const clap_plugin_t* plugin;
+        const clap_plugin_params_t* params;
+        const hdslave_desktop_debug_api_t* debug;
+        explicit Panel (const clap_plugin_factory_t* f)
+        {
+            plugin = f->create_plugin (f, &host, f->get_plugin_descriptor (f, 0)->id);
+            RCHECK (plugin && plugin->init (plugin));
+            params = static_cast<const clap_plugin_params_t*> (plugin->get_extension (plugin, CLAP_EXT_PARAMS));
+            debug = static_cast<const hdslave_desktop_debug_api_t*> (plugin->get_extension (plugin, "com.hdslave.desktop.debug/1"));
+            RCHECK (plugin->activate (plugin, 48000.0, 1, 512) && plugin->start_processing (plugin));
+            RCHECK (debug && debug->ui_open (plugin));
+            int w = 0, h = 0;
+            RCHECK (debug->ui_render (plugin, 1352, 708, 1, &w, &h) != nullptr);
+        }
+        ~Panel()
+        {
+            debug->ui_close (plugin);
+            plugin->stop_processing (plugin);
+            plugin->deactivate (plugin);
+            plugin->destroy (plugin);
+        }
+        void drag (float x, float y, float by)
+        {
+            debug->ui_mouse (plugin, 0, x, y, 0, 0, 0, 1);
+            debug->ui_mouse (plugin, 1, x, y + by, 0, 0, 0, 1);
+            debug->ui_mouse (plugin, 2, x, y + by, 0, 0, 0, 1);
+        }
+        double value (clap_id id)
+        {
+            double v = -1.0;
+            params->get_value (plugin, id, &v);
+            return v;
+        }
+        void call (bool process, In& in, Out& out)
+        {
+            if (! process) return params->flush (plugin, &in.events, &out.list);
+            float l[128] {}, r[128] {};
+            float* outs[2] = { l, r };
+            clap_audio_buffer_t buffer { outs, nullptr, 2, 0, 0 };
+            clap_process_t p {};
+            p.frames_count = 128;
+            p.audio_outputs = &buffer;
+            p.audio_outputs_count = 1;
+            p.in_events = &in.events;
+            p.out_events = &out.list;
+            RCHECK (plugin->process (plugin, &p) != CLAP_PROCESS_ERROR);
+        }
+    };
+    // A continuous parameter's knob: one drag up, one value or more told, all of one parameter from 0 to 1.
+    float atX = 0.0f, atY = 0.0f;
+    clap_id id = CLAP_INVALID_ID;
+    for (float y = 40.0f; y < 700.0f && id == CLAP_INVALID_ID; y += 24.0f)
+        for (float x = 24.0f; x < 1340.0f && id == CLAP_INVALID_ID; x += 48.0f)
+        {
+            Panel a (f);
+            In none;
+            Out out;
+            a.drag (x, y, -12.0f);
+            a.call (true, none, out);
+            clap_param_info_t info {};
+            for (uint32_t i = 0; ! out.values.empty() && i < a.params->count (a.plugin); ++i)
+                if (a.params->get_info (a.plugin, i, &info) && info.id == out.values[0].id && ! (info.flags & CLAP_PARAM_IS_STEPPED)
+                    && info.min_value == 0.0 && info.max_value == 1.0 && out.of (info.id).size() == out.values.size()
+                    && out.values.back().value != info.default_value)
+                    atX = x, atY = y, id = info.id;
+        }
+    RCHECK (id != CLAP_INVALID_ID);
+    if (id == CLAP_INVALID_ID) return;
+    struct Case { bool process; uint32_t at; bool hostEnds; };
+    for (const Case c : { Case { true, 0, false }, Case { true, 50, true }, Case { false, 0, false }, Case { false, 50, true } })
+    {
+        Panel a (f);
+        const double own = 0.123;
+        In in, none;
+        Out out;
+        in.param (c.at, id, own);
+        a.drag (atX, atY, -12.0f);
+        a.call (c.process, in, out);
+        const auto told = out.of (id);
+        const double shown = told.empty() ? own : told.back(); // the host applies its own as it sends it, then what it is told
+        RCHECK (std::fabs (shown - a.value (id)) < 1.0e-6 && (std::fabs (shown - own) < 1.0e-6) == c.hostEnds);
+        out.values.clear();
+        a.drag (atX, atY, -12.0f); // the panel's next edit is told as ever
+        a.call (c.process, none, out);
+        RCHECK (! out.of (id).empty() && std::fabs (out.of (id).back() - a.value (id)) < 1.0e-6 && std::fabs (a.value (id) - own) > 1.0e-6);
+    }
+    // A mapped controller's value (CC 20 at full, at frame 30) the same way: the state's last 128 words are the map.
+    Panel a (f);
+    const auto* state = static_cast<const clap_plugin_state_t*> (a.plugin->get_extension (a.plugin, CLAP_EXT_STATE));
+    MemStream m;
+    const clap_ostream_t os { &m, MemStream::write };
+    const clap_istream_t is { &m, MemStream::read };
+    RCHECK (state->save (a.plugin, &os) && m.data.size() > 512);
+    if (m.data.size() <= 512) return;
+    std::memcpy (m.data.data() + m.data.size() - 512 + 20 * 4, &id, 4);
+    RCHECK (state->load (a.plugin, &is));
+    for (const uint32_t at : { 10u, 30u, 50u })
+    {
+        In in;
+        Out out;
+        if (at > 30) in.midi (0xb0, 20, 127, 30);
+        in.param (at, id, 0.123);
+        if (at <= 30) in.midi (0xb0, 20, 127, 30);
+        a.call (true, in, out);
+        const auto told = out.of (id);
+        RCHECK (std::fabs (a.value (id) - (at > 30 ? 0.123 : 1.0)) < 1.0e-6);
+        RCHECK (std::fabs ((told.empty() ? 0.123 : told.back()) - a.value (id)) < 1.0e-6);
+    }
+}
+
+bool run (const clap_plugin_entry_t* inner, const clap_plugin_factory_t* desktop)
 {
     const auto* f = inner ? static_cast<const clap_plugin_factory_t*> (inner->get_factory (CLAP_PLUGIN_FACTORY_ID)) : nullptr;
     if (! f)
@@ -739,7 +1140,11 @@ bool run (const clap_plugin_entry_t* inner)
     pageRetryAfterHostValue (f);
     engineSupersedesPageEdit (f);
     releaseBeforeNextPress (f);
-    std::printf ("%s  refused reports: %d checks, %d failed\n", failures ? "FAIL" : "PASS", checks, failures);
+    pageEditWithHostValue (f);
+    smallMoves (f);
+    loadDropsTransposition (f);
+    panelEditWithHostValue (desktop);
+    std::printf ("%s  reports, jumps, loads: %d checks, %d failed\n", failures ? "FAIL" : "PASS", checks, failures);
     return failures == 0;
 }
 } // namespace reports
@@ -976,7 +1381,7 @@ bool testOnePlugin (const std::string& clapPath, const std::string& snapDir)
 #else
     const auto* inner = reinterpret_cast<const clap_plugin_entry_t*> (dlsym (lib, "hdslave_inner_clap_entry"));
 #endif
-    const bool reported = reports::run (inner); // the bundle's entry has initialised it
+    const bool reported = reports::run (inner, factory); // the bundle's entry has initialised it
     entry->deinit();
 
 #ifdef _WIN32

@@ -238,6 +238,11 @@ inline float quantizeSemitones (float semitones, int mode)
 // at 48 kHz is about 1e-5 frames: a clock that falls on a block's first frame could otherwise come a frame late, by
 // how the host's rounding fell for that block, so the sound would depend on the block size.
 constexpr double clockSlack = 1.0e-3;
+// A place moved by a 64th note (in quarters) or less is not a jump: a host's place is not always a straight line from
+// block to block.
+constexpr double jumpBeats = 1.0 / 16.0;
+// A move of exactly a 64th note rounds to either side of it: it is not past it.
+constexpr double jumpSlack = 1.0e-9;
 
 class Engine
 {
@@ -269,6 +274,10 @@ public:
         tick = 0;
         now = 0;
         playing = false;
+        reached = -1.0e300;
+        heldKey = heldId = -1;
+        if (outlived)
+            dropTranspose();
         for (auto& c : clocks)
             c = Clock {};
         for (auto& l : lanes)
@@ -297,6 +306,10 @@ public:
                 clocks[1].regridWanted = ! ownClock2(); // Clock 2 on its own grid keeps it
                 break;
             case clock2: clocks[1].regridWanted = true; break;
+            case drone:
+                if (v >= 0.5f && outlived)
+                    dropTranspose();
+                break;
             case bits1: lanes[0].bits = (uint8_t) v; break;
             case bits2: lanes[1].bits = (uint8_t) v; break;
             case length1: lanes[0].length = std::max (1, (int) v); break;
@@ -316,7 +329,14 @@ public:
     {
         switch (id)
         {
-            case ParamId::trigger: strikeLevel (1.0f); break;
+            case ParamId::trigger:
+                if (outlived && heldKey < 0)
+                {
+                    dropTranspose();
+                    stepped();
+                }
+                strikeLevel (1.0f);
+                break;
             case ParamId::advance:
                 // Moves both play heads (and their write heads) on a bit, without playing; not while running.
                 if (! running())
@@ -352,14 +372,38 @@ public:
 
     // A MIDI note: transposes the quantized sequences (the note's distance from middle C); while the sequencers are
     // not running it also triggers both envelopes, at its velocity.
-    void note (int key, float velocity)
+    void note (int key, float velocity, int32_t id = -1)
     {
         transpose = (float) (key - transposeNote);
+        heldKey = key, heldId = id;
+        outlived = false;
         dirty = true;
         retarget();
         snapSequenced();
         if (! running())
             strikeLevel (velocity);
+    }
+
+    // A key let go (`key` -1: every key; `id` -1: whichever note it was). The sound and the transposition stay as they
+    // are: it only tells the next state or preset load whether the note that set the transposition is still held. If one
+    // was loaded while it was (`outlived`), the transposition goes now, unless the note still rings: then it goes with
+    // what sounds next (an on bit, Trigger, Drone turned on).
+    void noteOff (int key, int32_t id = -1)
+    {
+        if ((key < 0 || key == heldKey) && (id < 0 || heldId < 0 || id == heldId))
+        {
+            heldKey = heldId = -1;
+            if (outlived && (eg2.idle() || knob[ParamId::drone] >= 0.5f))
+                dropTranspose();
+        }
+    }
+
+    // A state or preset was loaded: it plays from the patch as saved, so the transposition a released note left goes
+    // (a note still held keeps its pitch until it is let go and has rung out: noteOff).
+    void loaded()
+    {
+        outlived = heldKey >= 0;
+        dropTranspose();
     }
 
     // A value the engine set itself (Bit Flip, Bit Shift, Corrupt, Recall), once each: the host must hear them as the
@@ -416,15 +460,18 @@ public:
             return;
         }
         // A Play lines the sequences up with the song's place, from bit 1 at the top. A place other than where the last
-        // block ended by under half a step is the host's count drifting from ours (its tempo moved inside the block):
-        // the clocks carry on, so none plays twice and none is lost. Further is a jump, or a loop going round: line up
-        // again, the play heads keeping how far they are from the song's place (after a Reset, an Advance, Bit
-        // Shift 2).
+        // block ended by more than a block and a 64th note (a jump, a loop going round), or on by more than a block
+        // past two clocks (Swing 75 at 1/64), lines them up again, the play heads keeping how far they are from the
+        // song's place (after a Reset, an Advance, Bit Shift 2). Less than that is drift (a tempo change inside the
+        // last block, the host's place off its line), followed as it is: the clocks already played are not played
+        // again (a step back holds them until the song is past them again), one passed is played at once.
         const double moved = std::fabs (beats - position);
         if (! playing)
             relocate (beats, window, true);
-        else if (moved > 0.5 * perFrame && moved >= 0.5 * std::min (grid (0), grid (1)))
+        else if (moved > 0.5 * perFrame && moved >= window * perFrame && (moved > jumpBeats + jumpSlack || passesTwo (beats)))
             relocate (beats, window, false);
+        else if (beats < position)
+            reached = std::max (reached, position); // held: where the clocks got to, for a Clock Div change meanwhile
         playing = true;
         position = beats;
     }
@@ -626,6 +673,8 @@ private:
         if (! ((lanes[lane].bits >> bit) & 1))
             return false;
         l.held = lanes[lane].cv[bit];
+        if (outlived)
+            dropTranspose();
         return true;
     }
 
@@ -683,6 +732,18 @@ private:
         return beats / g + 1.0e-9 < clockBeat (c, b) / g ? b - 1 : b; // between the grid line and the late clock
     }
 
+    // Whether going on to `beats` at once would play two of a clock's steps or more on one frame. A clock whose grid
+    // just changed counts from `beats` anyway (regrid).
+    bool passesTwo (double beats) const
+    {
+        if (beats <= position)
+            return false;
+        for (int c = 0; c < (ownClock2() ? 2 : 1); ++c)
+            if (! clocks[c].regridWanted && clockAtOrBefore (c, beats) > clocks[c].last + 1)
+                return true;
+        return false;
+    }
+
     // `fresh`: a Play, which starts the play heads at the song's place itself (offsets cleared).
     void relocate (double beats, double window, bool fresh)
     {
@@ -702,6 +763,7 @@ private:
             clocks[c].regridWanted = false;
         }
         position = beats;
+        reached = -1.0e300;
         if (knob[ParamId::run] < 0.5f) // stopped by Run, the sequences hold their places through the host's moves
             return;
         for (auto& l : lanes)
@@ -735,14 +797,12 @@ private:
         }
     }
 
-    // A grid changed: count clocks on the new one from here, without a burst of them. A clock on this very frame has
-    // not played (a frame's events come before its clocks), so it still does.
+    // A grid changed: count clocks on the new one from here, without a burst of them. A clock due on this frame (in
+    // the last frame's time) has not played (a frame's events come before its clocks), so it still does. From where
+    // the clocks got to: while the place is held behind them, not the place.
     void regrid (int c)
     {
-        int64_t b = clockAtOrBefore (c, position);
-        if ((position - clockBeat (c, b)) / perFrame < clockSlack)
-            --b;
-        clocks[c].last = b;
+        clocks[c].last = clockAtOrBefore (c, std::max (position, reached) - perFrame * (1.0 - clockSlack));
         clocks[c].regridWanted = false;
     }
 
@@ -753,6 +813,19 @@ private:
             return;
         eg1.trigger (level);
         eg2.trigger (level);
+    }
+
+    // A load (or, once its key is let go, a note that was held through one): the transposition of a note no longer held
+    // goes.
+    void dropTranspose()
+    {
+        if (heldKey >= 0)
+            return;
+        outlived = false;
+        if (transpose == 0.0f)
+            return;
+        transpose = 0.0f;
+        dirty = true;
     }
 
     // A step moved the sequences: their CVs land on the voice at once (no glide into a step).
@@ -972,6 +1045,7 @@ private:
     }
 
     double rate = 48000.0, perFrame = 0.0, position = 0.0;
+    double reached = -1.0e300; // the furthest place the clocks got to while the place stepped back (a hold); none
     float inner = 96000.0f, invInner = 1.0f / 96000.0f;
     float knob[ParamId::count] {};
     float target[smoothed] {}, smooth[smoothed] {};
@@ -979,6 +1053,9 @@ private:
     float decay1 = 0.0f, decay2 = 0.0f, attackRate = 1.0f; // the EGs' rates, worked out when `rated`
     bool rated = true;
     float transpose = 0.0f;
+    int heldKey = -1;      // the key that set it, while held (-1: let go), and its note id
+    int32_t heldId = -1;
+    bool outlived = false; // a state or preset was loaded while that key was held: what comes after the note plays as loaded
     int order = 0;
     bool droning = false, chained = false;
     bool playing = false, dirty = true, moving = false;

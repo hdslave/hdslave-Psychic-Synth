@@ -309,7 +309,15 @@ void handle (Plugin& p, const clap_event_header* e, const clap_output_events* ou
         {
             const auto* n = reinterpret_cast<const clap_event_note*> (e);
             if (n->velocity > 0.0 && n->key >= 0 && n->key < 128)
-                p.engine.note (n->key, (float) n->velocity);
+                p.engine.note (n->key, (float) n->velocity, n->note_id);
+            break;
+        }
+        case CLAP_EVENT_NOTE_OFF:
+        case CLAP_EVENT_NOTE_CHOKE:
+        {
+            // A hit rings out: the engine only marks the key as let go (Engine::noteOff).
+            const auto* n = reinterpret_cast<const clap_event_note*> (e);
+            p.engine.noteOff (n->key, n->note_id);
             break;
         }
         case CLAP_EVENT_MIDI:
@@ -317,16 +325,37 @@ void handle (Plugin& p, const clap_event_header* e, const clap_output_events* ou
             const auto* m = reinterpret_cast<const clap_event_midi*> (e);
             if ((m->data[0] & 0xf0) == 0x90 && m->data[2] > 0)
                 p.engine.note (m->data[1] & 0x7f, (float) (m->data[2] & 0x7f) / 127.0f);
+            else if ((m->data[0] & 0xf0) == 0x80 || (m->data[0] & 0xf0) == 0x90)
+                p.engine.noteOff (m->data[1] & 0x7f);
+            else if ((m->data[0] & 0xf0) == 0xb0 && (m->data[2] & 0x7f) == 0
+                     && ((m->data[1] & 0x7f) == 120 || (m->data[1] & 0x7f) == 123))
+                p.engine.noteOff (-1); // All Sound Off, All Notes Off: every key is let go
             break;
         }
         default: break;
     }
 }
 
+// Whether the host sets parameter `id` itself in this call, after the page's commands now taken (`settingsIn`: those at
+// frame 0 are already in, so only a later one counts).
+bool hostSetsLater (const clap_input_events* in, clap_id id, bool settingsIn)
+{
+    const uint32_t count = in != nullptr ? in->size (in) : 0;
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        const auto* e = in->get (in, i);
+        if (e->space_id == CLAP_CORE_EVENT_SPACE_ID && e->type == CLAP_EVENT_PARAM_VALUE && (! settingsIn || e->time != 0)
+            && reinterpret_cast<const clap_event_param_value*> (e)->param_id == id)
+            return true;
+    }
+    return false;
+}
+
 // Flush can deliver values even while stopped. A press waits for process and its transport,
 // and later edits wait behind it. A value the host's output queue refuses is kept for retryPageValues, which sends it
-// after the call's own events.
-void takePageCommands (Plugin& p, const clap_output_events* out, bool allowPress)
+// after the call's own events. One the host sets itself later in the same call is not told: the host's is the last
+// the engine takes, and telling the page's older one would leave the host showing it.
+void takePageCommands (Plugin& p, const clap_input_events* in, const clap_output_events* out, bool allowPress)
 {
     if (!p.pageWaiting.load (std::memory_order_acquire) || !tryLockAudio (p)) return;
     bool refused = false;
@@ -356,7 +385,7 @@ void takePageCommands (Plugin& p, const clap_output_events* out, bool allowPress
             p.values[i].store (edit.value, std::memory_order_relaxed);
             if (--pending.queued == 0) p.feed.preview[i].store (ScreenFeed::noEdit, std::memory_order_release);
             pending.tellValue = edit.value;
-            pending.tell = !pushValue (out, 0, edit.id, edit.value, 0);
+            pending.tell = !hostSetsLater (in, edit.id, allowPress) && !pushValue (out, 0, edit.id, edit.value, 0);
             refused |= pending.tell;
             p.resend[i] = false; // the page's value is the latest: an engine report kept for it is done with
             p.hostSet[i] = false; // ...and the host's own value before it too
@@ -434,7 +463,7 @@ void paramsFlush (const clap_plugin* plugin, const clap_input_events* in, const 
     auto& p = of (plugin);
     const uint32_t since = p.loads.load (std::memory_order_acquire);
     resendReports (p, out, 0, true);
-    takePageCommands (p, out, false);
+    takePageCommands (p, in, out, false);
     const uint32_t count = in ? in->size (in) : 0;
     for (uint32_t i = 0; i < count; ++i)
         handle (p, in->get (in, i), out, 0);
@@ -514,6 +543,7 @@ void loadAll (Plugin& p, const float* values, const float* buffer = nullptr, boo
         for (uint32_t i = 0; i < paramCount; ++i)
             if (paramTable[i].kind != Kind::button)
                 p.engine.set (paramTable[i].id, values[i]);
+        p.engine.loaded();
         if (buffer != nullptr)
             p.engine.setBuffer (full, buffer);
         publishScreen (p);
@@ -715,9 +745,12 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
     // What the main thread loaded (a state or a preset, while playing): the engine takes each value it does not have.
     const uint32_t since = p.loads.load (std::memory_order_acquire);
     if (p.mainChanged.exchange (false, std::memory_order_acquire))
+    {
         for (uint32_t i = 0; i < paramCount; ++i)
             if (paramTable[i].kind != Kind::button)
                 p.engine.set (paramTable[i].id, p.values[i].load (std::memory_order_relaxed));
+        p.engine.loaded();
+    }
     if (p.bufferLoaded.exchange (false, std::memory_order_acquire))
     {
         float values[seqStateCount];
@@ -729,7 +762,7 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
     // Releases the host refused before go at frame 0, before the block's own events (a press there has its own). Here
     // and at the block's end, each is called only when something waits: a block where nothing does pays a test each.
     if (p.releasesWaiting) resendReports (p, process->out_events, 0, true);
-    takePageCommands (p, process->out_events, false);
+    takePageCommands (p, process->in_events, process->out_events, false);
 
     // Settings at the block's first frame come first, the transport after them: a setting the host sends with Play
     // is in place for what Play does. Buttons and notes at that frame come after the transport: they act on where
@@ -762,7 +795,7 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
     else
         p.engine.transport (false, 0.0, 120.0, frames);
 
-    takePageCommands (p, process->out_events, true);
+    takePageCommands (p, process->in_events, process->out_events, true);
     uint32_t next = 0, done = 0;
     while (done < frames)
     {
