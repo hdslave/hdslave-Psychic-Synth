@@ -1,5 +1,7 @@
 # hdslave Psychic
 
+**Download** · [MPC Sample 0.3.3](https://github.com/hdslave/hdslave-Psychic-Synth/releases/download/v0.3.3/hdslave-Psychic-MPC-Sample-v0.3.3.zip)
+
 > **Work in progress.**
 
 **A generative analog-style dual-sequencer synthesizer (Labyrinth panel & flow) as a CLAP plug-in for the Akai MPC Sample.**
