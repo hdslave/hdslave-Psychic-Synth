@@ -6,7 +6,7 @@ Psychic is a generative synth voice played by two sequencers of eight bits and e
 
 ## Start playing
 
-1. Extract the SP-16 ZIP at the root of your USB stick. Keep `Plugins/Psychic.clap` in place. The guide and licences are in `PluginDocs/hdslave Psychic-docs/`. The presets are built in.
+1. Unzip the download on your computer. On the USB stick you start DriftOS from, open the `Plugins` folder (make it at the root of the stick if there is none) and drag `Psychic.clap` and the `Psychic` folder into it. If the computer asks, replace the older copies of these two. This guide and the licences are in `Psychic/docs/`. The presets are built in.
 2. In DriftOS, open **TRACK MENU** on an unused track. Set **TRACK TYPE** to **PLUGIN**, choose **SELECT PLUGIN → hdslave Psychic**, then tap **OPEN UI**.
 3. Press **PLAY**. The sequencers follow the host's tempo and song position. **RUN** at top right shows whether they run. Change it under **SEQ → CLOCK**.
 

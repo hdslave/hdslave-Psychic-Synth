@@ -446,11 +446,11 @@ That builds `build/Psychic-sp16.clap` for the unit and an arm64 Linux copy for t
 Each check in `tests/sp16.cpp` was seen to fail on a deliberately broken build (a gesture's end dropped, a page id
 repeated, a dirty rectangle left out, a timer left registered and so on).
 
-Package the ZIP for the stick with the sp16plugins packager (it holds `Plugins/Psychic.clap` and, in
-`PluginDocs/hdslave Psychic-docs/`, the control guide and every licence):
+Package the ZIP with the sp16plugins packager. Its contents are dragged into the stick's `Plugins` folder: `Psychic.clap`,
+and the `Psychic` folder with the control guide and every licence in `docs/`.
 
 ```sh
-tools/package-sp16.sh ~/src/sp16plugins build/Psychic-sp16.clap build/Psychic-0.3.3-sp16.1.zip
+tools/package-sp16.sh ~/src/sp16plugins build/Psychic-sp16.clap build/Psychic-0.3.3-sp16.1-SP-16.zip
 ```
 
 **Cost on the SP-16.** Guest instructions per audio callback of the unit binary under qemu-arm as a Cortex-A9, at
