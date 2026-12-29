@@ -1,6 +1,8 @@
 # hdslave Psychic
 
-**Download** · [MPC Sample 0.3.3](https://github.com/hdslave/hdslave-Psychic-Synth/releases/download/v0.3.3/hdslave-Psychic-MPC-Sample-v0.3.3.zip) · [SP-16 0.3.5-sp16.1](https://github.com/hdslave/hdslave-Psychic-Synth/releases/download/sp16-v0.3.5-sp16.1/Psychic-0.3.5-sp16.1-SP-16.zip)
+**Downloads** · [MPC Sample 0.3.5](https://github.com/hdslave/hdslave-Psychic-Synth/releases/download/v0.3.5/hdslave-Psychic-MPC-Sample-v0.3.5.zip) · [SP-16 0.3.5-sp16.2](https://github.com/hdslave/hdslave-Psychic-Synth/releases/download/sp16-v0.3.5-sp16.2/Psychic-0.3.5-sp16.2-SP-16.zip)
+
+**Desktop 0.1.6** · Mac [CLAP](https://github.com/hdslave/hdslave-Psychic-Synth/releases/download/desktop-v0.1.6/Psychic-0.1.6-macOS-universal-CLAP.zip) · Windows [CLAP](https://github.com/hdslave/hdslave-Psychic-Synth/releases/download/desktop-v0.1.6/Psychic-0.1.6-Windows-x64-CLAP.zip)
 
 > On SP-16, **Run** switches the pads between step previews and pitched notes. [See the six-knob banks and touch controls](docs/control-guides/sp16/README.md).
 
