@@ -70,7 +70,7 @@ Tap a button to press it. A button cannot be dragged.
 
 Tap **VOICE** to shape the sound or **SEQ** to set up the sequencers. Tap a bank below the header or turn the selector to move between banks. Push the selector to move to the next tab.
 
-Each of the six vertical strips lines up with a knob. The white mark in the middle of the fader sits directly above its knob label. **Read the parameter names in the DriftOS knob row** below the editor. The first strip on the left follows knob 1, the last strip on the right follows knob 6.
+**Read the parameter names in the DriftOS knob row** below the editor. Each of the six equal strips follows the knob beneath it, from knob 1 on the left to knob 6 on the right. The white mark shows the center of each fader. On older DriftOS builds the outer labels sit farther out, but the knob order is the same.
 
 Look above each plot to see what the fader controls. The line below the fader describes the current setting. Touch the fader to replace the plot with the exact value. Both lines stay visible as you drag. Lift your finger to see the plot again. On the step pages, the bars show stored voltages and a white mark picks out the step.
 

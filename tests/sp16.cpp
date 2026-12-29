@@ -356,7 +356,7 @@ void testDescriptorAndExtensions()
     CHECK (factory->get_plugin_count (factory) == 1);
     const auto* d = factory->get_plugin_descriptor (factory, 0);
     CHECK (d && std::strcmp (d->id, "com.hdslave.psychic") == 0);
-    CHECK (d && std::strcmp (d->version, "0.3.3-sp16.6") == 0);
+    CHECK (d && std::strcmp (d->version, "0.3.3-sp16.7") == 0);
     Inst i;
     CHECK (i.screen->struct_size >= sizeof (sixteen_plugin_screen_t) && i.screen->version == SIXTEEN_SCREEN_VERSION);
     CHECK (i.p->get_extension (i.p, CLAP_EXT_REMOTE_CONTROLS_COMPAT) == i.remote);
@@ -1491,17 +1491,22 @@ void testStripAlignment()
     {
         i.showPage (page);
         CHECK (i.render (s, true, rects) == 1);
+        int previousEdge = 0;
         for (int slot = 0; slot < 6; ++slot)
         {
             const int cx = L::slotCentre (slot), y = L::slotY0;
+            CHECK (cx == 65 + 130 * slot);
             // Measure the panel itself between the title and plot. Its left
             // and right margins must match, including on the two end strips.
             int leftEdge = s.w, rightEdge = -1;
             for (int x = L::divider (slot); x < L::divider (slot + 1); ++x)
                 if (s.px[size_t ((y + 26) * s.stride + x)] == 0xff1c1c32)
                     leftEdge = std::min (leftEdge, x), rightEdge = x + 1;
-            CHECK (cx - leftEdge == rightEdge - cx && rightEdge - leftEdge == L::panelW (slot));
-            CHECK (rightEdge - leftEdge == (slot == 0 || slot == 5 ? 96 : 128));
+            CHECK (cx - leftEdge == rightEdge - cx && rightEdge - leftEdge == L::panelW);
+            CHECK (rightEdge - leftEdge == 122);
+            CHECK (leftEdge - previousEdge == (slot ? 8 : 4));
+            if (slot == 5) CHECK (s.w - rightEdge == 4);
+            previousEdge = rightEdge;
             // The dark plot is bounded by its well. Text, caps and gate pads
             // all have brighter pixels than the strip background.
             auto checkBand = [&] (const char* name, int top, int bottom, bool well = false) {
@@ -1509,7 +1514,7 @@ void testStripAlignment()
                 for (int row = y + top; row < y + bottom; ++row)
                 {
                     const int start = L::slotX (slot) + 2;
-                    for (int x = start; x < start + L::slotW (slot) - 4; ++x)
+                    for (int x = start; x < start + L::slotW - 4; ++x)
                     {
                         const uint32_t px = s.px[size_t (row * s.stride + x)];
                         if (well ? px == 0xff111325 : ((px >> 8) & 255) >= 80)

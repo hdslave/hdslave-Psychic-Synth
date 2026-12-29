@@ -401,7 +401,7 @@ bool ScreenSp16::touchBank (int x, int y)
     for (int s = 0; s < 6; ++s)
     {
         const int sx = L::slotX (s), sy = L::slotY0;
-        if (x < sx || x >= sx + L::slotW (s) || y < sy || y >= sy + L::slotH)
+        if (x < sx || x >= sx + L::slotW || y < sy || y >= sy + L::slotH)
             continue;
         const uint32_t id = pages[page()].ids[s];
         drag = parameter (id).unit == Unit::bits ? Drag::bit : Drag::slot;
@@ -1399,7 +1399,7 @@ void ScreenSp16::paintSlot (const Canvas& c, int s) const
     const bool held = drag != Drag::none && slot == s;
     const int lane = sourceLane (id);
     const Ink accent = stripInk (id, lane);
-    c.rounded (L::panelX (s), y, L::panelW (s), L::slotH, 6, panel);
+    c.rounded (L::panelX (s), y, L::panelW, L::slotH, 6, panel);
     const float v = live[id], norm = (v - p.min) / (p.max - p.min);
 
     // Give the gate grid the same heading and footer as the five faders.

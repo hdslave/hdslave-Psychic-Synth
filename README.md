@@ -405,7 +405,7 @@ guards) and version 0.3.3 leave all 63 fingerprints as they were: no scenario lo
 
 ## Build for SP-16
 
-Version **0.3.3-sp16.6** is the edition for the SP-16 running DriftOS (32-bit ARM Linux, Cortex-A9).
+Version **0.3.3-sp16.7** is the edition for the SP-16 running DriftOS (32-bit ARM Linux, Cortex-A9).
 It is built from these sources with `PSYCHIC_SP16` defined. The engine, the CLAP id, the parameters (ids, ranges and
 choices), the presets and the state format are those of 0.3.3, so a state saved by one edition loads in the other. It
 has 0.3.3's fixes to the notes, jumps and reports the two share. The
@@ -461,7 +461,7 @@ Package the ZIP with the sp16plugins packager. Its contents are dragged into the
 and the `Psychic` folder with the control guide and every licence in `docs/`.
 
 ```sh
-tools/package-sp16.sh ~/src/sp16plugins build/Psychic-sp16.clap build/Psychic-0.3.3-sp16.6-SP-16.zip
+tools/package-sp16.sh ~/src/sp16plugins build/Psychic-sp16.clap build/Psychic-0.3.3-sp16.7-SP-16.zip
 ```
 
 **Cost on the SP-16.** Guest instructions per audio callback of the unit binary under qemu-arm as a Cortex-A9, at
