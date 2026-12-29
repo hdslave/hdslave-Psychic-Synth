@@ -875,6 +875,46 @@ bool hitAt (const std::vector<long>& hits, long frame)
     return std::any_of (hits.begin(), hits.end(), [=] (long h) { return std::labs (h - frame) <= 1; });
 }
 
+void clockAndState (const clap_plugin_factory_t* f)
+{
+    Inner a (f);
+    MemStream m;
+    const clap_ostream_t os { &m, MemStream::write };
+    RCHECK (a.state->save (a.plugin, &os));
+    auto load = [&] (MemStream bytes) {
+        const clap_istream_t is { &bytes, MemStream::read };
+        return a.state->load (a.plugin, &is);
+    };
+    RCHECK (load (m));
+    auto future = m;
+    future.data[4] = 2;
+    RCHECK (! load (future));
+    const size_t base = 12 + 8 * a.params->count (a.plugin);
+    RCHECK (m.data.size() > base + 12);
+    m.data.resize (base + 4);
+    RCHECK (! load (m));
+    m.data.resize (base);
+    RCHECK (load (m));
+    double value = 0.0;
+    RCHECK (! a.params->text_to_value (a.plugin, a.id ("Recall"), "1garbage", &value));
+
+    // Changing the two clocks in either order on one sample gives the same playback.
+    auto play = [&] (bool reverse) {
+        Inner synth (f);
+        synth.setup ({ { "Bits 1", 0 }, { "Bits 2", 255 }, { "EG Trig Mix", 1.0 },
+                       { "Clock Div", synth.valueOf ("Clock Div", "1/8") } });
+        return synth.play (128 * 430, [] (uint64_t n) { return double (n) / 24000; },
+                            [&] (uint64_t n, In& in) {
+            if (n != 40960) return;
+            auto b = [&] { in.param (40, synth.id ("Clock 2"), synth.valueOf ("Clock 2", "1/16")); };
+            if (reverse) b();
+            in.param (40, synth.id ("Clock Div"), synth.valueOf ("Clock Div", "1/4"));
+            if (! reverse) b();
+        });
+    };
+    RCHECK (play (false) == play (true));
+}
+
 // The song's place moved a little while it plays: a 64th note or less is no jump, whatever the Clock Div (a step passed
 // is not played again); further is one, back or on: the steps from there play as the song reaches them.
 void smallMoves (const clap_plugin_factory_t* f)
@@ -1141,6 +1181,7 @@ bool run (const clap_plugin_entry_t* inner, const clap_plugin_factory_t* desktop
     engineSupersedesPageEdit (f);
     releaseBeforeNextPress (f);
     pageEditWithHostValue (f);
+    clockAndState (f);
     smallMoves (f);
     loadDropsTransposition (f);
     panelEditWithHostValue (desktop);
@@ -1234,6 +1275,25 @@ bool testOnePlugin (const std::string& clapPath, const std::string& snapDir)
     {
         std::fprintf (stderr, "FAIL: state save envelope invalid for %s\n", desc->id);
         return false;
+    }
+    // A desktop envelope always includes all 128 CC assignments. Even a complete
+    // inner sound must not apply if the last byte of that table is missing.
+    if (ms.data.size() < 12 + 12 + 8 + 128 * sizeof (uint32_t)) return false;
+    for (size_t cut : { size_t (1), 128 * sizeof (uint32_t) })
+    {
+        MemStream partial = ms;
+        partial.data.resize (partial.data.size() - cut);
+        const float otherPitch = 0.875f;
+        std::memcpy (partial.data.data() + 12 + 12 + 4, &otherPitch, sizeof (otherPitch));
+        clap_istream_t in { &partial, MemStream::read };
+        const bool accepted = state->load (plug, &in);
+        MemStream current;
+        clap_ostream_t out { &current, MemStream::write };
+        if (accepted || !state->save (plug, &out) || current.data != ms.data)
+        {
+            std::fprintf (stderr, "FAIL: incomplete MIDI map accepted or state changed for %s\n", desc->id);
+            return false;
+        }
     }
     clap_istream_t is { &ms, MemStream::read };
     if (!state->load (plug, &is))

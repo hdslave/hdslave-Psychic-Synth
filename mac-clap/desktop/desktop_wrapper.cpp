@@ -677,24 +677,21 @@ bool loadDesktopState (const clap_plugin_t* p, const clap_istream_t* stream)
         uint32_t version = 0, innerSize = 0;
         std::memcpy (&version, raw.data() + 4, 4);
         std::memcpy (&innerSize, raw.data() + 8, 4);
-        if (version == 1 && raw.size() >= size_t (12) + innerSize)
-        {
-            MemIStream innerIn { raw.data() + 12, innerSize, 0 };
-            clap_istream_t memIn { &innerIn, MemIStream::readCb };
-            if (!dp.innerState->load (dp.inner, &memIn))
-                return false;
+        // Every HDSD v1 save carries a full CC map. Check the entire envelope before
+        // giving the engine a sound, so a short read leaves both parts untouched.
+        uint32_t ccTable[128];
+        if (version != 1 || innerSize > raw.size() - 12 || raw.size() - 12 - innerSize < sizeof (ccTable))
+            return false;
+        MemIStream innerIn { raw.data() + 12, innerSize, 0 };
+        clap_istream_t memIn { &innerIn, MemIStream::readCb };
+        if (!dp.innerState->load (dp.inner, &memIn))
+            return false;
 
-            const size_t ccOffset = size_t (12) + innerSize;
-            if (raw.size() >= ccOffset + 128 * sizeof (uint32_t))
-            {
-                uint32_t ccTable[128];
-                std::memcpy (ccTable, raw.data() + ccOffset, sizeof (ccTable));
-                for (int i = 0; i < 128; ++i)
-                    dp.ccMap[i].store (ccTable[i], std::memory_order_release);
-            }
-            dp.markAllDirty();
-            return true;
-        }
+        std::memcpy (ccTable, raw.data() + 12 + innerSize, sizeof (ccTable));
+        for (int i = 0; i < 128; ++i)
+            dp.ccMap[i].store (ccTable[i], std::memory_order_release);
+        dp.markAllDirty();
+        return true;
     }
 
     // Raw MPC state fallback

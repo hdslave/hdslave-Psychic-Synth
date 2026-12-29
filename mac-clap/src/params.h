@@ -10,7 +10,7 @@
 #include <strings.h>
 
 #ifndef PSYCHIC_VERSION
-#define PSYCHIC_VERSION "0.1.5"
+#define PSYCHIC_VERSION "0.1.6"
 #endif
 
 namespace psychic
@@ -360,7 +360,13 @@ inline bool parseParam (const Param& p, const char* raw, float& v)
     }
     if (p.kind == Kind::button)
     {
-        v = (strcasecmp (text, "Pressed") == 0 || std::atof (text) >= 0.5) ? 1.0f : 0.0f;
+        if (strcasecmp (text, "Press") == 0) return v = 0.0f, true;
+        if (strcasecmp (text, "Pressed") == 0) return v = 1.0f, true;
+        char* end = nullptr;
+        const double n = std::strtod (text, &end);
+        if (end == text || *end != 0 || ! std::isfinite (n))
+            return false;
+        v = n >= 0.5 ? 1.0f : 0.0f;
         return true;
     }
     if (p.unit == Unit::bits && std::strlen (text) == 8 && std::strspn (text, "Xx.-01oO*") == 8)

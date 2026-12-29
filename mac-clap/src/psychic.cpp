@@ -577,7 +577,7 @@ bool stateLoad (const clap_plugin* plugin, const clap_istream* stream)
     char tag[4] = {};
     uint32_t header[2] = {};
     if (! readAll (stream, tag, 4) || std::memcmp (tag, stateTag, 4) != 0 || ! readAll (stream, header, sizeof (header))
-        || header[0] == 0 || header[1] > 4096)
+        || header[0] == 0 || header[0] > stateVersion || header[1] > 4096)
         return false;
     float loaded[paramCount];
     for (uint32_t i = 0; i < paramCount; ++i)
@@ -597,9 +597,14 @@ bool stateLoad (const clap_plugin* plugin, const clap_istream* stream)
         buffered[i] = loaded[paramIndex (seqStateIds[i])];
     bool full = false;
     uint32_t bufferHeader[2] = {};
-    if (readAll (stream, tag, 4) && std::memcmp (tag, bufferTag, 4) == 0 && readAll (stream, bufferHeader, sizeof (bufferHeader))
-        && bufferHeader[1] <= 4096)
+    // Clean EOF here is a legacy values-only patch. Once the trailer starts, require all of it
+    // before applying anything, including when the host delivers one byte per read.
+    const int64_t first = stream->read (stream, tag, 1);
+    if (first != 0)
     {
+        if (first != 1 || ! readAll (stream, tag + 1, 3) || std::memcmp (tag, bufferTag, 4) != 0
+            || ! readAll (stream, bufferHeader, sizeof (bufferHeader)) || bufferHeader[1] > 4096)
+            return false;
         full = bufferHeader[0] != 0;
         for (uint32_t i = 0; i < bufferHeader[1]; ++i)
         {
