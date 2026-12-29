@@ -405,17 +405,27 @@ guards) and version 0.3.3 leave all 63 fingerprints as they were: no scenario lo
 
 ## Build for SP-16
 
-Version **0.3.3-sp16.1** is the edition for the SP-16 running DriftOS (32-bit ARM Linux, Cortex-A9).
+Version **0.3.3-sp16.2** is the edition for the SP-16 running DriftOS (32-bit ARM Linux, Cortex-A9).
 It is built from these sources with `PSYCHIC_SP16` defined. The engine, the CLAP id, the parameters (ids, ranges and
 choices), the presets and the state format are those of 0.3.3, so a state saved by one edition loads in the other. It
 has 0.3.3's fixes to the notes, jumps and reports the two share. The
 define adds the SP-16 page (`org.sixteen.screen/2`, and `/1` for older hosts), twelve `clap.remote-controls` pages
 for the encoders, a timer for the page's animation, and the ARM flush-to-zero setting. Nothing in the MPC build
 changes with it. The [SP-16 control guide](docs/control-guides/sp16/README.md)
-shows the page.
+covers the controls and encoder assignments.
 
-Not yet run on an SP-16. It is checked under qemu-arm in the `sp16-toolchain:gcc11-egl` image and by the sp16plugins
-0.2 conformance checker, but nobody has played it on the unit, heard it there, or opened it in the DriftOS preview.
+![Psychic on SP-16 with two editable voltage lanes, gate pads and the saved step readout](docs/control-guides/sp16/pattern.png)
+
+On **PATTERN**, tap **DRAW** to sweep a pitch shape across either sequencer. Use **EDIT** for small vertical adjustments.
+Tap a numbered pad to flip its gate. After **SAVE**, press **HOLD TO COMPARE** to see the saved pattern until you lift your finger.
+**VOICE** and **SEQ** have six vertical strips per bank. DriftOS shows each parameter name below its strip.
+The step banks also put CV range and length on knobs 5 and 6. Each lane’s settings bank puts its clock on knob 6.
+
+![The six oscillator strips above their parameter names in DriftOS Classic](docs/control-guides/sp16/voice-osc.png)
+
+All twelve banks have been opened in the DriftOS desktop preview with the SP-16 Classic theme.
+The unit binary has been tested under qemu-arm. Touch feel, playback under load and listening checks on a
+physical SP-16 are still pending.
 
 Build and test it with the SP-16 toolchain image, in the same VM:
 
@@ -427,15 +437,12 @@ That builds `build/Psychic-sp16.clap` for the unit and an arm64 Linux copy for t
 `build/preview/data/driftos/Plugins/Psychic.clap`. `make sp16-test` then runs, all under `qemu-arm -cpu cortex-a9`:
 
 - `sp16-check-glibc` on the unit binary (glibc 2.13 at most);
-- `tests/sp16.cpp`, the SP-16 page through its CLAP extensions: the twelve remote pages (valid ids, none twice in a
-  page, every parameter but the nine buttons on exactly one page); a drag on every card of every bank, on every
-  cell's voltage, and a tap on every bit, gate and stepped card, each changing exactly its parameter inside one
-  balanced gesture, with `mark_dirty` only once the edit is finished; the buttons pressed without gestures; a drag
-  ended by closing the page, by a second touch and by a state loaded under the finger; a state saved and loaded into
-  another instance showing the same page; renders that write nothing past the canvas, report every changed pixel in
-  their rectangles and match a whole repaint, on the full canvas and a smaller one; redraw requests only while the
-  page is open and something changed; the timer registered while the page is open and asking only while something
-  moves; version 1; and a host with only `clap.log` and `clap.params`. It writes pictures of the page to `build/sp16/`;
+- `tests/sp16.cpp` checks all twelve banks through the plug-in’s CLAP extensions. Every bank has six distinct,
+  labelled controls. All parameters except the nine momentary buttons appear on at least one bank. The tests
+  exercise every strip, step, gate and button, forward and reverse drawing, saved pattern comparison, bank
+  shortcuts and cancellation on load. They check that edits send balanced gestures, saved state reopens with the
+  same display, partial redraws match complete frames, and redraws stop when idle. They also test version 1
+  and a minimal host. Captures go to `build/sp16/`;
 - the MPC host tests (`tests/host.cpp`) against the unit binary;
 - `tests/sp16-math.cpp`, built with the plug-in's flags: the inline `fmax`, `fmin`, `rint` and `floor` the ARM build
   uses in place of libm calls (see the cost below), bit for bit against libm over 1.6 million inputs in all four
@@ -450,7 +457,7 @@ Package the ZIP with the sp16plugins packager. Its contents are dragged into the
 and the `Psychic` folder with the control guide and every licence in `docs/`.
 
 ```sh
-tools/package-sp16.sh ~/src/sp16plugins build/Psychic-sp16.clap build/Psychic-0.3.3-sp16.1-SP-16.zip
+tools/package-sp16.sh ~/src/sp16plugins build/Psychic-sp16.clap build/Psychic-0.3.3-sp16.2-SP-16.zip
 ```
 
 **Cost on the SP-16.** Guest instructions per audio callback of the unit binary under qemu-arm as a Cortex-A9, at

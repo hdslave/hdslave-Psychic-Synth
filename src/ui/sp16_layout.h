@@ -1,33 +1,32 @@
-// Where things are on the SP-16 page (780 x 285 physical pixels). The page and its tests (tests/sp16.cpp) both use
-// these, so a test touches what the player would touch.
+// Physical pixels shared by the SP-16 page and its touch tests.
 #pragma once
 
 namespace psychic::sp16::layout
 {
 constexpr int width = 780, height = 285;
+constexpr int headerH = 46, mastX = 8, mastY = 3;
+constexpr int tabX = 231, tabY = 6, tabW = 106, tabH = 34, tabPitch = 110, tabCount = 3;
+constexpr int clockX = tabX + tabPitch * tabCount, runX = 694, runY = 6, runW = 78, runH = 34;
 
-// Header: the masthead (at 1:1) with the orbiting eye, three tabs, and the clock and Run on the right.
-constexpr int headerH = 48, mastX = 8, mastY = 4;
-constexpr int tabX = 244, tabY = 9, tabW = 96, tabH = 30, tabPitch = 102, tabCount = 3;
-constexpr int runX = 700, runY = 9, runW = 72, runH = 30;
+// Two voltage plots. One column includes its gate pad and half the segment to each neighbour.
+constexpr int columnX0 = 48, columnPitch = 72, laneY0 = 50, lanePitch = 96, laneH = 90;
+constexpr int zeroY = 30, excursion = 22, gateY = 62, gateH = laneH - gateY;
+constexpr int readX = 632, readY = laneY0, readW = 140, compareY = 120, modeY = 198, modeH = 38;
+constexpr int buttonX0 = 6, buttonY = 243, buttonPitch = 86, buttonW = 80, buttonH = 37, buttonCount = 9;
 
-// Contact sheet: the saved and live prints, the selected cell's readout, the punch card, and the nine buttons.
-constexpr int labelY = 52, filmY = 70, filmH = 68, filmW = 298, savedX = 8, liveX = 312;
-constexpr int frameX = 5, framePitch = 36, frameW = 32, frameH = 28, frameY0 = 76;
-constexpr int readX = 616, readY = 52, readW = 156, readH = 84;
-constexpr int sheetY = 140, sheetH = 98, sheetX = 8, sheetW = 764;
-constexpr int columnX0 = 80, columnPitch = 86, columnW = 82, laneY0 = 166, lanePitch = 36, laneH = 32;
-constexpr int punchX = 8, punchY = 5, punchW = 16, punchH = 22; // in a cell; a tap within punchW + 12 toggles the gate
-constexpr int buttonX0 = 8, buttonY = 245, buttonPitch = 85, buttonW = 81, buttonH = 36, buttonCount = 9;
-
-// A bank: its chips, then six control cards (encoders 1-3 on top, 4-6 below).
-constexpr int chipX0 = 8, chipY = 54, chipH = 26, chipSpan = 770, chipGap = 6;
-constexpr int slotX0 = 8, slotPitchX = 258, slotW = 248, slotY0 = 90, slotPitchY = 97, slotH = 89;
-constexpr int bitX = 12, bitY = 40, bitPitch = 28, bitSize = 22; // the eight bits on a Bits card
+// SP-16 Classic places readouts at (92 + 219 * slot) logical pixels. The plug-in body
+// begins at 16, with 1.6 logical pixels per panel pixel. Put dividers halfway between them.
+constexpr int chipX0 = 8, chipY = 49, chipH = 31, chipSpan = 770, chipGap = 6;
+constexpr int slotY0 = 86, slotH = 194, faderY = slotY0 + 89, faderTravel = 90;
+constexpr int slotCentre (int s) { return ((92 + 219 * s - 16) * 5 + 4) / 8; }
+constexpr int divider (int s) { return s == 0 ? 0 : s == 6 ? width : (slotCentre (s - 1) + slotCentre (s) + 1) / 2; }
+constexpr int slotX (int s) { return divider (s) + 3; }
+constexpr int slotW (int s) { return divider (s + 1) - divider (s) - 6; }
+constexpr int bitW = 48, bitH = 29;
+constexpr int bitX (int s, int k) { return slotCentre (s) - 51 + (k % 2) * 54; }
+constexpr int bitY (int k) { return slotY0 + 55 + (k / 2) * 34; }
 
 constexpr int column (int k) { return columnX0 + columnPitch * k; }
 constexpr int lane (int l) { return laneY0 + lanePitch * l; }
 constexpr int chipPitch (int count) { return chipSpan / count; }
-constexpr int slotX (int slot) { return slotX0 + slotPitchX * (slot % 3); }
-constexpr int slotY (int slot) { return slotY0 + slotPitchY * (slot / 3); }
 } // namespace psychic::sp16::layout

@@ -356,7 +356,7 @@ void testDescriptorAndExtensions()
     CHECK (factory->get_plugin_count (factory) == 1);
     const auto* d = factory->get_plugin_descriptor (factory, 0);
     CHECK (d && std::strcmp (d->id, "com.hdslave.psychic") == 0);
-    CHECK (d && std::strcmp (d->version, "0.3.3-sp16.1") == 0);
+    CHECK (d && std::strcmp (d->version, "0.3.3-sp16.2") == 0);
     Inst i;
     CHECK (i.screen->struct_size >= sizeof (sixteen_plugin_screen_t) && i.screen->version == SIXTEEN_SCREEN_VERSION);
     CHECK (i.p->get_extension (i.p, CLAP_EXT_REMOTE_CONTROLS_COMPAT) == i.remote);
@@ -365,7 +365,7 @@ void testDescriptorAndExtensions()
     CHECK (i.v1->knobs && i.v1->render && i.v1->touch && i.v1->selector_turn && i.v1->selector_push);
 }
 
-// Every parameter but the nine buttons is on exactly one page, six slots each at most, slots 7 and 8 empty.
+// All 12 banks have six distinct labelled controls. Only clock, range and length have shortcuts.
 void testRemotePages()
 {
     resetLog();
@@ -395,9 +395,19 @@ void testRemotePages()
             if (paramIndex (id) < 0) continue;
             CHECK (param (id).kind != Kind::button);
             CHECK (inPage.insert (id).second);
+            clap_param_info pi {};
+            CHECK (i.params->get_info (i.p, uint32_t (paramIndex (id)), &pi));
+            CHECK (pi.id == id && pi.name[0] && std::strcmp (pi.name, param (id).name) == 0);
             ++seen[id];
         }
-        CHECK (used >= 4);
+        CHECK (used == 6);
+        if (k == 6 || k == 7)
+            CHECK (page.param_ids[5] == (k == 6 ? ParamId::clockDiv : ParamId::clock2));
+        if (k >= 8)
+        {
+            CHECK (page.param_ids[4] == (k < 10 ? ParamId::cvRange1 : ParamId::cvRange2));
+            CHECK (page.param_ids[5] == (k < 10 ? ParamId::length1 : ParamId::length2));
+        }
     }
     clap_remote_controls_page page {};
     CHECK (! i.remote->get (i.p, n, &page));
@@ -407,8 +417,10 @@ void testRemotePages()
         if (p.kind == Kind::button) CHECK (seen.count (p.id) == 0);
         else
         {
-            CHECK (seen.count (p.id) == 1 && seen[p.id] == 1);
-            if (seen[p.id] != 1) std::printf ("  not on exactly one page: %s\n", p.name);
+            using namespace ParamId;
+            const int expected = p.id == clockDiv || p.id == clock2 ? 2 :
+                                 p.id == cvRange1 || p.id == cvRange2 || p.id == length1 || p.id == length2 ? 3 : 1;
+            CHECK (seen[p.id] == expected);
         }
     }
 }
@@ -419,7 +431,7 @@ void testNavigation()
     resetLog();
     Inst i;
     i.open();
-    CHECK (lastSuggested() == 9); // the sheet's encoders: A 1-4
+    CHECK (lastSuggested() == 9); // the pattern's encoders: A 1-4
     for (uint32_t k = 0; k < 12; ++k)
     {
         clap_remote_controls_page page {};
@@ -444,9 +456,9 @@ void testNavigation()
     CHECK (! i.screen->selector_turn (i.p, 0));
     CHECK (i.screen->selector_push (i.p)); // to SEQ, its first bank
     CHECK (lastSuggested() == 6);
-    CHECK (i.screen->selector_push (i.p)); // to the sheet
+    CHECK (i.screen->selector_push (i.p)); // to the pattern
     CHECK (lastSuggested() == 9);
-    // On the sheet it moves the selected cell; the encoders follow its group of four.
+    // On the pattern it moves the selected cell; the encoders follow its group of four.
     const size_t before = hostLog.suggested.size();
     for (int n = 0; n < 3; ++n) CHECK (i.screen->selector_turn (i.p, 1));
     CHECK (hostLog.suggested.size() == before); // still A 1-4: not suggested again
@@ -461,7 +473,7 @@ void testNavigation()
     i.close();
 }
 
-// A drag on each control card of each bank changes that parameter alone, in one gesture; a tap on a stepped card
+// A drag on each control strip of each bank changes that parameter alone, in one gesture; a tap on a stepped strip
 // steps it; a tap on a bit toggles that bit. The host hears mark_dirty once the edit is finished, not before.
 void testBankEdits()
 {
@@ -476,14 +488,10 @@ void testBankEdits()
         for (int s = 0; s < 6; ++s)
         {
             const clap_id id = page.param_ids[s];
-            if (id == CLAP_INVALID_ID)
-            {
-                // An empty card takes no touch.
-                CHECK (! i.touch (SIXTEEN_TOUCH_DOWN, L::slotX (s) + 40, L::slotY (s) + 40));
-                continue;
-            }
+            CHECK (id != CLAP_INVALID_ID);
+            if (id == CLAP_INVALID_ID) continue;
             const Param& info = param (id);
-            const int x = L::slotX (s) + L::slotW / 2, y = L::slotY (s) + L::slotH / 2;
+            const int x = L::slotCentre (s), y = L::slotY0 + L::slotH / 2;
             if (info.unit == Unit::bits)
             {
                 for (int b = 0; b < 8; ++b)
@@ -491,7 +499,7 @@ void testBankEdits()
                     const auto before = i.snapshot();
                     const int marks = hostLog.marks;
                     i.out.list.clear();
-                    i.tap (L::slotX (s) + L::bitX + b * L::bitPitch + L::bitSize / 2, L::slotY (s) + L::bitY + L::bitSize / 2);
+                    i.tap (L::bitX (s, b) + L::bitW / 2, L::bitY (b) + L::bitH / 2);
                     CHECK (hostLog.marks == marks + 1);
                     i.flush();
                     const auto after = i.snapshot();
@@ -499,10 +507,10 @@ void testBankEdits()
                     CHECK ((int) after[(size_t) paramIndex (id)] == ((int) before[(size_t) paramIndex (id)] ^ (1 << b)));
                     CHECK (i.out.oneGesture (id));
                 }
-                // A drag across the card is no edit.
+                // A drag across the strip is no edit.
                 const auto before = i.snapshot();
                 i.out.list.clear();
-                i.drag (x, L::slotY (s) + 10, 0, 60);
+                i.drag (x, L::slotY0 + 10, 0, 60);
                 i.flush();
                 CHECK (i.snapshot() == before && i.out.list.empty());
                 continue;
@@ -529,7 +537,7 @@ void testBankEdits()
                 std::printf ("  page %u slot %d (%s): %zu events\n", k, s, info.name, i.out.list.size());
             if (info.kind != Kind::continuous)
             {
-                // A tap steps a stepped card, wrapping at its end.
+                // A tap steps a stepped strip, wrapping at its end.
                 const double from = i.get (id);
                 const auto before2 = i.snapshot();
                 i.out.list.clear();
@@ -541,7 +549,7 @@ void testBankEdits()
             }
             else
             {
-                // A tap on a continuous card changes nothing.
+                // A tap on a continuous strip changes nothing.
                 const auto before2 = i.snapshot();
                 const int marks2 = hostLog.marks;
                 i.out.list.clear();
@@ -555,9 +563,9 @@ void testBankEdits()
     }
 }
 
-// The contact sheet: each cell's voltage by a vertical drag, its gate by a tap on its punch, the selection by a tap
-// on a frame of the prints or the selector, the gate of the selected cell by the selector's push, and the nine buttons.
-void testSheetEdits()
+// The pattern: each cell's voltage by a vertical drag, its gate by a tap on its pad, the selection by a tap
+// on the graph or the selector, the gate of the selected cell by the selector's push, and the nine buttons.
+void testPatternEdits()
 {
     resetLog();
     Inst i;
@@ -584,9 +592,9 @@ void testSheetEdits()
         i.drag (x + 60, y, 50, 0);
         i.flush();
         CHECK (i.snapshot() == before && i.out.list.empty());
-        // Gate: a tap on the punch.
+        // Gate: a tap on the pad.
         marks = hostLog.marks;
-        i.tap (x + L::punchX + L::punchW / 2, cellY (cell) + L::punchY + L::punchH / 2);
+        i.tap (x + L::columnPitch / 2, cellY (cell) + L::gateY + L::gateH / 2);
         CHECK (hostLog.marks == marks + 1);
         i.flush();
         after = i.snapshot();
@@ -594,13 +602,13 @@ void testSheetEdits()
         CHECK ((int) i.get (bits) == ((int) before[(size_t) paramIndex (bits)] ^ (1 << (cell % 8))));
         CHECK (i.out.oneGesture (bits));
     }
-    // A frame of the live print selects its cell: no edit.
+    // A tap on the graph selects its cell: no edit.
     for (int cell : { 13, 2, 7 })
     {
         const auto before = i.snapshot();
         const int marks = hostLog.marks;
         i.out.list.clear();
-        i.tap (L::liveX + L::frameX + L::framePitch * (cell % 8) + L::frameW / 2, L::frameY0 + L::frameH * (cell / 8) + L::frameH / 2);
+        i.tap (cellX (cell) + L::columnPitch / 2, cellY (cell) + L::zeroY);
         i.flush();
         CHECK (i.snapshot() == before && i.out.list.empty() && hostLog.marks == marks);
         CHECK (lastSuggested() == 9 + clap_id (cell / 4));
@@ -633,6 +641,95 @@ void testSheetEdits()
     i.close();
 }
 
+// Exercise the gestures through CLAP, including a complete lane between two touch samples.
+void testPatternTools()
+{
+    resetLog();
+    Inst i;
+    i.open();
+    const auto initial = i.snapshot();
+    const auto state = i.save();
+    constexpr int draw = L::readX + 3 * L::readW / 4, edit = L::readX + L::readW / 4;
+    constexpr int mode = L::modeY + L::modeH / 2;
+    constexpr int start = L::column (0) + L::columnPitch / 2, end = start + 7 * L::columnPitch;
+    constexpr int top = L::lane (0) + L::zeroY - L::excursion, bottom = top + 2 * L::excursion;
+    i.tap (draw, mode);
+    CHECK (i.touch (SIXTEEN_TOUCH_DOWN, start, top));
+    CHECK (i.touch (SIXTEEN_TOUCH_UP, end, bottom));
+    i.flush();
+    CHECK (lastSuggested() == 10);
+    CHECK (i.out.gestures() == 16 && i.out.open.empty() && ! i.out.unbalanced);
+    CHECK (changedIds (initial, i.snapshot()).size() == 8);
+    for (int k = 0; k < 8; ++k)
+    {
+        CHECK (std::abs (i.get (cvOf (k)) - (1.0 - 2.0 * k / 7)) < 1e-6);
+        CHECK (i.out.count (CLAP_EVENT_PARAM_VALUE, cvOf (k)) == 1);
+    }
+    for (const auto& e : i.out.list)
+        if (e.type == CLAP_EVENT_PARAM_VALUE) CHECK (e.inGesture);
+
+    // Reverse direction, leave both edges and cross the other lane: the stroke stays on B.
+    i.out.list.clear();
+    const auto ramp = i.snapshot();
+    CHECK (i.touch (SIXTEEN_TOUCH_DOWN, end, bottom + L::lanePitch));
+    CHECK (i.touch (SIXTEEN_TOUCH_MOVE, -20, top));
+    CHECK (i.touch (SIXTEEN_TOUCH_UP, -20, top));
+    i.flush();
+    CHECK (lastSuggested() == 11 && i.out.gestures() == 16 && i.out.open.empty() && ! i.out.unbalanced);
+    CHECK (changedIds (ramp, i.snapshot()).size() == 8);
+    for (int k = 0; k < 8; ++k)
+        CHECK (std::abs (i.get (cvOf (8 + k)) - i.get (cvOf (k))) < 1e-6);
+
+    // In DRAW a gate stays a gate. A swipe starting there cannot paint or toggle it.
+    const auto both = i.snapshot();
+    i.drag (start, L::lane (0) + L::gateY + 8, 100, -70);
+    i.flush();
+    CHECK (i.snapshot() == both);
+    i.tap (start, L::lane (0) + L::gateY + 8);
+    i.flush();
+    CHECK (changedIds (both, i.snapshot()) == std::vector<clap_id> { bitsOf (0) });
+
+    // Loading a project cancels drawing, including any edits still queued for the engine.
+    CHECK (i.touch (SIXTEEN_TOUCH_DOWN, start, bottom));
+    CHECK (i.touch (SIXTEEN_TOUCH_MOVE, end, top));
+    i.load (state);
+    CHECK (i.touch (SIXTEEN_TOUCH_MOVE, start, bottom));
+    CHECK (i.touch (SIXTEEN_TOUCH_UP, end, bottom));
+    i.flush();
+    CHECK (i.snapshot() == initial && i.out.open.empty() && ! i.out.unbalanced);
+    i.tap (start, top);
+    i.flush();
+    CHECK (i.snapshot() == initial);
+    i.tap (draw, mode);
+    i.tap (edit, mode);
+    i.tap (start, top);
+    i.flush();
+    CHECK (i.snapshot() == initial);
+
+    i.out.list.clear();
+    i.tap (L::runX + 30, L::runY + 15);
+    i.flush();
+    CHECK (i.out.oneGesture (ParamId::run) && i.get (ParamId::run) == 0.0);
+    // Drag the centre detent of a bipolar fader through one half-travel to reach maximum.
+    i.showPage (0);
+    i.out.list.clear();
+    i.drag (L::slotCentre (1), L::faderY + L::faderTravel / 2, 0, -L::faderTravel / 2);
+    i.flush();
+    CHECK (i.out.oneGesture (ParamId::vcoEg1Amt) && i.get (ParamId::vcoEg1Amt) == 1.0);
+    i.drag (L::slotCentre (1), L::slotY0 + 22, 0, 20);
+    i.flush();
+    CHECK (std::abs (i.get (ParamId::vcoEg1Amt) - 0.8) < 1e-6);
+    i.tap (L::clockX + 10, 20);
+    CHECK (lastSuggested() == 6);
+    for (int lane = 0; lane < 2; ++lane)
+    {
+        i.showTab (0);
+        i.tap (22, L::lane (lane) + 22);
+        CHECK (lastSuggested() == clap_id (7 + lane));
+    }
+    i.close();
+}
+
 // A drag the page closes on, a touch whose release never came, a state loaded under a finger: each gesture the host
 // heard begin, it hears end.
 void testUnfinishedDrags()
@@ -642,7 +739,7 @@ void testUnfinishedDrags()
         Inst i;
         i.open();
         i.showPage (0);
-        const int x = L::slotX (0) + 100, y = L::slotY (0) + 40;
+        const int x = L::slotCentre (0), y = L::slotY0 + 40;
         CHECK (i.touch (SIXTEEN_TOUCH_DOWN, x, y));
         CHECK (i.touch (SIXTEEN_TOUCH_MOVE, x, y - 30));
         const int marks = hostLog.marks;
@@ -666,11 +763,11 @@ void testUnfinishedDrags()
         Inst i;
         i.open();
         i.showPage (3);
-        CHECK (i.touch (SIXTEEN_TOUCH_DOWN, L::slotX (0) + 100, L::slotY (0) + 40));
-        CHECK (i.touch (SIXTEEN_TOUCH_MOVE, L::slotX (0) + 100, L::slotY (0) + 10));
-        CHECK (i.touch (SIXTEEN_TOUCH_DOWN, L::slotX (1) + 100, L::slotY (1) + 40));
-        CHECK (i.touch (SIXTEEN_TOUCH_MOVE, L::slotX (1) + 100, L::slotY (1) + 10));
-        CHECK (i.touch (SIXTEEN_TOUCH_UP, L::slotX (1) + 100, L::slotY (1) + 10));
+        CHECK (i.touch (SIXTEEN_TOUCH_DOWN, L::slotCentre (0), L::slotY0 + 40));
+        CHECK (i.touch (SIXTEEN_TOUCH_MOVE, L::slotCentre (0), L::slotY0 + 10));
+        CHECK (i.touch (SIXTEEN_TOUCH_DOWN, L::slotCentre (1), L::slotY0 + 40));
+        CHECK (i.touch (SIXTEEN_TOUCH_MOVE, L::slotCentre (1), L::slotY0 + 10));
+        CHECK (i.touch (SIXTEEN_TOUCH_UP, L::slotCentre (1), L::slotY0 + 10));
         i.flush();
         CHECK (i.out.count (CLAP_EVENT_PARAM_GESTURE_BEGIN, ParamId::cutoff) == 1 && i.out.count (CLAP_EVENT_PARAM_GESTURE_END, ParamId::cutoff) == 1);
         CHECK (i.out.count (CLAP_EVENT_PARAM_GESTURE_BEGIN, ParamId::resonance) == 1 && i.out.count (CLAP_EVENT_PARAM_GESTURE_END, ParamId::resonance) == 1);
@@ -686,7 +783,7 @@ void testUnfinishedDrags()
         Inst i;
         i.open();
         i.showPage (0);
-        const int x = L::slotX (0) + 100, y = L::slotY (0) + 40;
+        const int x = L::slotCentre (0), y = L::slotY0 + 40;
         CHECK (i.touch (SIXTEEN_TOUCH_DOWN, x, y));
         CHECK (i.touch (SIXTEEN_TOUCH_MOVE, x, y - 30));
         i.load (saved);
@@ -717,7 +814,7 @@ void testState()
     Inst a;
     a.open();
     a.drag (cellX (3) + 60, cellY (3) + 16, 0, -60);
-    a.tap (cellX (9) + L::punchX + 8, cellY (9) + L::punchY + 11);
+    a.tap (cellX (9) + L::columnPitch / 2, cellY (9) + L::gateY + L::gateH / 2);
     a.flush();
     a.tap (buttonX (7), buttonY); // SAVE
     a.block();
@@ -728,9 +825,9 @@ void testState()
     }
     a.drag (cellX (5) + 60, cellY (5) + 16, 0, 50);
     a.showPage (3);
-    a.drag (L::slotX (0) + 120, L::slotY (0) + 40, 0, -50);
+    a.drag (L::slotCentre (0), L::slotY0 + 40, 0, -50);
     a.showPage (6);
-    a.tap (L::slotX (2) + 120, L::slotY (2) + 40); // Length 1 steps (wraps 8 to 1)
+    a.tap (L::slotCentre (2), L::slotY0 + 40); // Length 1 steps (wraps 8 to 1)
     a.flush();
     a.block();
     const auto bytes = a.save();
@@ -742,7 +839,7 @@ void testState()
     for (int view = 0; view < 3; ++view)
     {
         auto show = [&] (Inst& i) {
-            if (view == 0) i.showTab (0), i.tap (L::liveX + L::frameX + L::framePitch * 5 + 10, L::frameY0 + 10);
+            if (view == 0) i.showTab (0), i.tap (cellX (5) + L::columnPitch / 2, cellY (5) + L::zeroY);
             if (view == 1) i.showPage (3);
             if (view == 2) i.showPage (6);
         };
@@ -832,10 +929,10 @@ void testRender()
         CHECK (whole.sameCanvas (s));
         if (! inside || ! whole.sameCanvas (s)) std::printf ("  render step %d (%s): %s\n", step, what, inside ? "differs from a whole paint" : "a change outside its rectangles");
     };
-    // The sheet.
+    // The pattern.
     i.flush ({ { ParamId::vcoFreq, 0.9 } });
-    check ("a parameter the sheet does not show");
-    i.tap (L::liveX + L::frameX + L::framePitch * 5 + 10, L::frameY0 + 10);
+    check ("a parameter the pattern does not show");
+    i.tap (cellX (5) + L::columnPitch / 2, cellY (5) + L::zeroY);
     check ("select a cell");
     CHECK (i.touch (SIXTEEN_TOUCH_DOWN, cellX (3) + 60, cellY (3) + 16));
     check ("hold a cell");
@@ -844,9 +941,9 @@ void testRender()
     CHECK (i.touch (SIXTEEN_TOUCH_UP, cellX (3) + 60, cellY (3) - 30));
     i.flush();
     check ("let go");
-    i.tap (cellX (12) + L::punchX + 8, cellY (12) + L::punchY + 11);
+    i.tap (cellX (12) + L::columnPitch / 2, cellY (12) + L::gateY + L::gateH / 2);
     i.flush();
-    check ("punch a gate");
+    check ("toggle a gate");
     for (int n = 0; n < 40; ++n)
     {
         i.block (true, 256);
@@ -862,21 +959,37 @@ void testRender()
     check ("the button's light goes");
     i.flush ({ { ParamId::length1, 5.0 }, { ParamId::cv2First + 2, -0.9 } });
     check ("the host sets a length and a voltage");
+    // Holding the saved pattern is visual only. Releasing restores the exact live pixels.
+    const auto beforeCompare = i.snapshot();
+    const Surface live = s;
+    const int marks = hostLog.marks;
+    i.out.list.clear();
+    CHECK (i.touch (SIXTEEN_TOUCH_DOWN, L::readX + 34, L::compareY + 20));
+    check ("saved pattern");
+    CHECK (! live.sameCanvas (s));
+    CHECK (i.touch (SIXTEEN_TOUCH_UP, 0, 0));
+    check ("live pattern again");
+    CHECK (live.sameCanvas (s) && i.out.list.empty() && hostLog.marks == marks && i.snapshot() == beforeCompare);
+    i.tap (L::readX + 100, L::modeY + 16);
+    check ("draw mode");
+    i.drag (L::column (0) + 24, L::lane (0) + 12, L::columnPitch * 7, 34, 1);
+    i.flush();
+    check ("paint all eight steps", 2);
     // The banks.
     i.showTab (1);
     check ("VOICE", 2);
     i.showPage (3);
     check ("VCF");
-    CHECK (i.touch (SIXTEEN_TOUCH_DOWN, L::slotX (4) + 100, L::slotY (4) + 40));
-    check ("hold a card");
-    CHECK (i.touch (SIXTEEN_TOUCH_MOVE, L::slotX (4) + 100, L::slotY (4) + 10));
+    CHECK (i.touch (SIXTEEN_TOUCH_DOWN, L::slotCentre (4), L::slotY0 + 40));
+    check ("hold a strip");
+    CHECK (i.touch (SIXTEEN_TOUCH_MOVE, L::slotCentre (4), L::slotY0 + 10));
     check ("drag it");
-    CHECK (i.touch (SIXTEEN_TOUCH_UP, L::slotX (4) + 100, L::slotY (4) + 10));
+    CHECK (i.touch (SIXTEEN_TOUCH_UP, L::slotCentre (4), L::slotY0 + 10));
     i.flush();
     check ("let go");
     i.showPage (6);
     check ("SEQ A");
-    i.tap (L::slotX (4) + L::bitX + 2 * L::bitPitch + 5, L::slotY (4) + L::bitY + 5);
+    i.tap (L::bitX (4, 2) + 5, L::bitY (2) + 5);
     i.flush();
     check ("a bit");
     i.flush ({ { ParamId::chain, 1.0 }, { ParamId::run, 0.0 } });
@@ -885,7 +998,7 @@ void testRender()
     now += 40;
     check ("stopped");
     i.showTab (0);
-    check ("back to the sheet", 3);
+    check ("back to the pattern", 3);
     CHECK (painted >= 15);
     i.close();
 
@@ -898,7 +1011,7 @@ void testRender()
     CHECK (rects[0].x == 0 && rects[0].y == 0 && rects[0].width == 400 && rects[0].height == 200);
     CHECK (t.outsideIntact() && t.opaque());
     k.showTab (1);
-    k.drag (L::slotX (1) + 50, L::slotY (1) + 40, 0, -30);
+    k.drag (L::slotCentre (1), L::slotY0 + 40, 0, -30);
     k.flush();
     const auto before = t.px;
     const uint32_t n = k.render (t, false, rects);
@@ -1016,7 +1129,7 @@ void testMinimalHost()
         std::vector<sixteen_screen_rect_t> rects;
         CHECK (i.render (s, true, rects) == 1);
         i.showPage (2);
-        i.drag (L::slotX (0) + 100, L::slotY (0) + 40, 0, -30);
+        i.drag (L::slotCentre (0), L::slotY0 + 40, 0, -30);
         i.tap (buttonX (3), buttonY);
         i.showTab (0);
         i.tap (buttonX (3), buttonY);
@@ -1117,7 +1230,7 @@ void testBugRegressions()
         Inst i;
         i.open();
         i.showPage (0);
-        const int sx = L::slotX (0) + 100, sy = L::slotY (0) + 40;
+        const int sx = L::slotCentre (0), sy = L::slotY0 + 40;
         i.out.list.clear();
         CHECK (i.touch (SIXTEEN_TOUCH_DOWN, sx, sy));
         CHECK (i.touch (SIXTEEN_TOUCH_MOVE, sx, sy - 30));
@@ -1157,8 +1270,8 @@ void testBugRegressions()
         Inst i;
         i.open();
         i.showPage (6); // SEQ A, slot 4 is bits1
-        const int bx = L::slotX (4) + L::bitX + 2 * L::bitPitch + L::bitSize / 2;
-        const int by = L::slotY (4) + L::bitY + L::bitSize / 2;
+        const int bx = L::bitX (4, 2) + L::bitW / 2;
+        const int by = L::bitY (2) + L::bitH / 2;
         const auto before = i.snapshot();
         i.out.list.clear();
         i.drag (bx, by, 0, -20);
@@ -1172,7 +1285,7 @@ void testBugRegressions()
         i.close();
     }
 
-    // Bug 1.8b, 1.8c, 1.8e: orphan TOUCH_DOWN redraws, animationDue ignores sheet-only flashes on bank tabs,
+    // Bug 1.8b, 1.8c, 1.8e: orphan TOUCH_DOWN redraws, animationDue ignores pattern-only flashes on bank tabs,
     // and bipolar bar at max has no 1 px right overhang.
     {
         resetLog();
@@ -1185,7 +1298,7 @@ void testBugRegressions()
         // 1.8b: orphan TOUCH_DOWN on empty space after touching a slot requests redraw and clears highlight.
         i.showPage (0);
         CHECK (i.render (s, true, rects, 16, 1000) == 1);
-        CHECK (i.touch (SIXTEEN_TOUCH_DOWN, L::slotX (0) + 100, L::slotY (0) + 40));
+        CHECK (i.touch (SIXTEEN_TOUCH_DOWN, L::slotCentre (0), L::slotY0 + 40));
         CHECK (i.render (s, false, rects, 16, 1010) > 0);
         hostLog.redraws = 0;
         CHECK (! i.touch (SIXTEEN_TOUCH_DOWN, 2, 2));
@@ -1202,13 +1315,14 @@ void testBugRegressions()
         i.timer->on_timer (i.p, timerId);
         CHECK (hostLog.redraws == 0);
 
-        // 1.8e: bipolar bar at max (vcoEg1Amt = 1.0 in slot 1 on OSC) does not paint past track's right edge.
+        // 1.8e: the bipolar fader at maximum stays inside its top stop, including the cap.
         i.showPage (0);
         i.flush ({ { ParamId::vcoEg1Amt, 1.0 } });
         CHECK (i.render (s, true, rects, 16, 1040) == 1);
-        const int rightEdge = L::slotX (1) + 12 + (L::slotW - 24);
-        const int barY = L::slotY (1) + 70;
-        CHECK (s.px[(size_t) (barY * s.stride + rightEdge)] == 0xff26213c);
+        const int cx = L::slotCentre (1);
+        CHECK (s.px[(size_t) (L::faderY * s.stride + cx)] == 0xff0c0b1b);
+        CHECK (s.px[(size_t) ((L::faderY - 4) * s.stride + cx)] == 0xff51f2d2);
+        CHECK (s.px[(size_t) ((L::faderY - 9) * s.stride + cx)] == 0xff1c1c32);
         i.close();
     }
 
@@ -1221,7 +1335,7 @@ void testBugRegressions()
         Inst i;
         i.open();
         i.showPage (0);
-        const int sx = L::slotX (0) + 100, sy = L::slotY (0) + 40;
+        const int sx = L::slotCentre (0), sy = L::slotY0 + 40;
         i.out.list.clear();
         CHECK (i.touch (SIXTEEN_TOUCH_DOWN, sx, sy));
         CHECK (i.touch (SIXTEEN_TOUCH_MOVE, sx, sy - 30));
@@ -1241,18 +1355,18 @@ void capture()
     resetLog();
     Inst i;
     i.open();
-    // A pattern saved, then changed: the prints differ in four cells.
+    // A pattern saved, then changed: four cells differ.
     i.drag (cellX (1) + 60, cellY (1) + 16, 0, -30);
     i.flush();
     i.tap (buttonX (7), buttonY);
     i.block();
     i.drag (cellX (2) + 60, cellY (2) + 16, 0, 40);
     i.drag (cellX (11) + 60, cellY (11) + 16, 0, -50);
-    i.tap (cellX (4) + L::punchX + 8, cellY (4) + L::punchY + 11);
-    i.tap (cellX (13) + L::punchX + 8, cellY (13) + L::punchY + 11);
+    i.tap (cellX (4) + L::columnPitch / 2, cellY (4) + L::gateY + L::gateH / 2);
+    i.tap (cellX (13) + L::columnPitch / 2, cellY (13) + L::gateY + L::gateH / 2);
     i.flush();
     for (int n = 0; n < 60; ++n) i.block (true, 256);
-    i.tap (L::liveX + L::frameX + L::framePitch * 2 + 10, L::frameY0 + 10);
+    i.tap (cellX (2) + L::columnPitch / 2, cellY (2) + L::zeroY);
     {
         Surface first; // SAVE's light comes and goes before the pictures
         std::vector<sixteen_screen_rect_t> rects;
@@ -1265,7 +1379,10 @@ void capture()
         const std::string path = folder + "/" + name;
         CHECK (writePng (path.c_str(), s.px.data(), s.w, s.h, s.stride));
     };
-    shot ("psychic-sp16-sheet.png", 20000);
+    shot ("psychic-sp16-pattern.png", 20000);
+    CHECK (i.touch (SIXTEEN_TOUCH_DOWN, L::readX + 34, L::compareY + 20));
+    shot ("psychic-sp16-saved.png", 20000);
+    CHECK (i.touch (SIXTEEN_TOUCH_UP, L::readX + 34, L::compareY + 20));
     i.showPage (0);
     shot ("psychic-sp16-voice-osc.png", 20000);
     i.showPage (3);
@@ -1306,7 +1423,8 @@ int main (int argc, char** argv)
         { "remote-control pages", testRemotePages },
         { "navigation and the selector", testNavigation },
         { "bank edits", testBankEdits },
-        { "sheet edits", testSheetEdits },
+        { "pattern edits", testPatternEdits },
+        { "pattern tools", testPatternTools },
         { "unfinished drags", testUnfinishedDrags },
         { "state", testState },
         { "render", testRender },

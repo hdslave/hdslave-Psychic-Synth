@@ -1,4 +1,4 @@
-// The SP-16 edition's page (org.sixteen.screen/2, and /1 for older hosts): the contact sheet at 780 x 285, with the
+// The SP-16 edition's page (org.sixteen.screen/2, and /1 for older hosts): the pattern editor at 780 x 285, with the
 // voice and sequencer controls in banks that match the remote-controls pages the six encoders follow. Built only with
 // PSYCHIC_SP16. Everything here runs on the host's main thread; the page reads the parameters and the sequencers'
 // heads through the same atomics as the MPC page (ScreenFeed).
@@ -32,7 +32,7 @@ struct Sp16Edit
 };
 struct Sp16Edits
 {
-    static constexpr int capacity = 8;
+    static constexpr int capacity = 8 * 3; // a fast stroke can cross all eight CVs in one event
     Sp16Edit list[capacity] {};
     int count = 0;
     void add (Sp16Edit::Kind kind, uint32_t id, float value = 0.0f)
@@ -73,7 +73,7 @@ class ScreenSp16
 
   private:
     enum Region { header, eye, regionMax = 16 };
-    enum class Drag : uint8_t { none, slot, cell, bit };
+    enum class Drag : uint8_t { none, slot, cell, bit, draw, compare };
     struct Shown
     {
         uint64_t signature = 0;
@@ -91,7 +91,7 @@ class ScreenSp16
     int slot = -1, bitIndex = -1, originX = 0, originY = 0, axis = 0;
     uint32_t dragId = CLAP_INVALID_ID;
     float originValue = 0.0f, lastSent = 0.0f;
-    bool onPunch = false, gesture = false, cancelled = false;
+    bool drawMode = false, onGate = false, gesture = false, cancelled = false;
     int pressed = -1;
     bool pressPending = false;
     uint32_t pressedAt = 0;
@@ -111,20 +111,22 @@ class ScreenSp16
     float current (uint32_t id) const;
     int head (int s, bool write) const { return int ((heads >> (10 * s + (write ? 5 : 0))) & 31); }
     float saved (uint32_t id) const { return memory[(size_t) seqStateIndex (id)]; }
+    bool comparing() const { return drag == Drag::compare && haveMemory && ! cancelled; }
+    float plotted (uint32_t id) const { return comparing() ? saved (id) : live[id]; }
     bool cellChanged (int cell) const;
     int orbitAt (uint32_t now, uint64_t clock, bool moving) const;
     int flashAt (int s, uint32_t now, uint32_t serial) const;
     int buttonAt (uint32_t now) const;
     void finish (Sp16Edits& out);
-    void move (int x, int y, bool final, Sp16Edits& out);
+    void drawTo (int x, int y, Sp16Edits& out);
+    void move (int x, int y, Sp16Edits& out);
     void sendValue (uint32_t id, float value, Sp16Edits& out);
     void standalone (uint32_t id, float value, Sp16Edits& out);
-    bool touchSheet (int x, int y, Sp16Edits& out);
+    bool touchPattern (int x, int y, Sp16Edits& out);
     bool touchBank (int x, int y);
     void paintHeader (const sp16::Canvas& c) const;
-    void paintFilms (const sp16::Canvas& c) const;
+    void paintLanes (const sp16::Canvas& c) const;
     void paintReadout (const sp16::Canvas& c) const;
-    void paintCard (const sp16::Canvas& c) const;
     void paintColumn (const sp16::Canvas& c, int k) const;
     void paintButtons (const sp16::Canvas& c) const;
     void paintChips (const sp16::Canvas& c) const;
