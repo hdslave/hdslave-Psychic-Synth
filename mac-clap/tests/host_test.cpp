@@ -992,7 +992,7 @@ void loadDropsTransposition (const clap_plugin_factory_t* f)
             }
         return periods > 0 ? periods * 48000.0 / (last - first) : 0.0;
     };
-    auto near = [] (double hz, double want) { return std::fabs (hz / want - 1.0) < 0.01; };
+    auto pitchNear = [] (double hz, double want) { return std::fabs (hz / want - 1.0) < 0.01; };
     auto patch = [] (Inner& a, double drone, double decay) {
         a.setup ({ { "Drone", drone }, { "EG2 Decay", decay }, { "Bits 1", 1 }, { "Length 1", 1 }, { "Bits 2", 0 }, { "EG Trig Mix", 0.0 },
                    { "VCO Freq", 0.5 }, { "VCO Level", 0.5 }, { "Mod VCO Level", 0.0 }, { "Ring Mod Level", 0.0 }, { "Noise Level", 0.0 },
@@ -1011,17 +1011,17 @@ void loadDropsTransposition (const clap_plugin_factory_t* f)
         {
             Inner a (f);
             patch (a, 1.0, 0.9); // still ringing at the release: Drone alone ends the transposition there
-            RCHECK (near (pitch (a), root));
+            RCHECK (pitchNear (pitch (a), root));
             a.stopped (1280, [] (In& in) { in.note (CLAP_EVENT_NOTE_ON, 36); });
             a.stopped (1280, [] (In& in) { in.note (CLAP_EVENT_NOTE_OFF, 40); }); // another key let go is not it
             if (under) a.reload();
-            RCHECK (near (pitch (a), root / 4.0));
+            RCHECK (pitchNear (pitch (a), root / 4.0));
             a.stopped (1280, release);
-            RCHECK (near (pitch (a), under ? root : root / 4.0));
+            RCHECK (pitchNear (pitch (a), under ? root : root / 4.0));
             a.reload();
-            RCHECK (near (pitch (a), root));
+            RCHECK (pitchNear (pitch (a), root));
             a.stopped (1280, [] (In& in) { in.note (CLAP_EVENT_NOTE_ON, 48); }); // the keys play on from there
-            RCHECK (near (pitch (a), root / 2.0));
+            RCHECK (pitchNear (pitch (a), root / 2.0));
         }
     // On the envelope: loaded under the held note, which rings out as it was.
     struct Next { const char* name; double value; bool plays; };
@@ -1040,7 +1040,7 @@ void loadDropsTransposition (const clap_plugin_factory_t* f)
                 a.setup ({ { "EG2 Decay", 0.9 } }); // long enough to measure
                 const auto l = a.play (128 * 48, [&] (uint64_t n) { return next.plays ? (double) n / 24000.0 : -1.0; },
                                        [&] (uint64_t n, In& in) { if (n == 0) in.param (0, a.id (next.name), next.value); });
-                RCHECK (near (frequency (l, 2000), loaded ? root : root / 4.0));
+                RCHECK (pitchNear (frequency (l, 2000), loaded ? root : root / 4.0));
             }
             RCHECK (rung[0] == rung[1]);
         }
