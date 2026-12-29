@@ -1367,21 +1367,24 @@ void fader (const Canvas& c, int cx, int y, const Param& p, float norm, Ink colo
     c.rounded (cx - 7, y - 5, 14, travel + 11, 6, ground);
     c.rounded (cx - 3, y, 6, travel + 1, 3, rule);
     c.box (cx - 3, std::min (at, anchor), 6, std::abs (at - anchor) + 1, colour);
+    // Keep the tick marks clear of the cap, even when they share its row.
+    constexpr int capHalf = 21, tickStart = capHalf + 4;
     const int intervals = p.kind == Kind::continuous ? 16 : int (p.max - p.min);
     for (int i = 0; i <= intervals; ++i)
     {
         const int row = y + (i * travel + intervals / 2) / intervals;
         const bool major = i % 4 == 0 || i == intervals || p.kind != Kind::continuous;
-        const int len = major ? 12 : 5;
+        const int len = major ? 10 : 5;
         const Ink tick = row == anchor ? muted : major ? mix (dim, panel, 64) : rule;
-        c.box (cx - 15 - len, row, len, 1, tick);
-        c.box (cx + 15, row, len, 1, tick);
+        c.box (cx - tickStart - len, row, len, 1, tick);
+        c.box (cx + tickStart, row, len, 1, tick);
     }
     const Ink face = held ? light : colour;
-    c.rounded (cx - 24, at - 8, 48, 17, 4, ground);
-    c.rounded (cx - 22, at - 6, 44, 13, 3, mix (face, panel, 85));
-    c.rounded (cx - 22, at - 6, 44, 11, 3, face);
-    c.box (cx - 16, at - 1, 32, 2, ground);
+    c.rounded (cx - capHalf, at - 8, 2 * capHalf, 17, 4, ground);
+    c.rounded (cx - capHalf + 2, at - 6, 2 * capHalf - 4, 13, 3, face);
+    c.box (cx - 13, at - 1, 26, 3, ground);
+    c.box (cx - 2, at - 3, 4, 7, ground);
+    c.box (cx - 1, at - 2, 2, 5, light);
 }
 } // namespace
 
@@ -1396,7 +1399,7 @@ void ScreenSp16::paintSlot (const Canvas& c, int s) const
     const bool held = drag != Drag::none && slot == s;
     const int lane = sourceLane (id);
     const Ink accent = stripInk (id, lane);
-    c.rounded (L::panelX (s), y, L::panelW, L::slotH, 6, panel);
+    c.rounded (L::panelX (s), y, L::panelW (s), L::slotH, 6, panel);
     const float v = live[id], norm = (v - p.min) / (p.max - p.min);
 
     // Give the gate grid the same heading and footer as the five faders.
@@ -1408,15 +1411,13 @@ void ScreenSp16::paintSlot (const Canvas& c, int s) const
         c.center (x, L::titleY, w, "Gates", light, control);
         for (int j = 0; j < 8; ++j)
         {
-            // Keep the original touch targets and inset the visible pad at its outer edge.
-            constexpr int padW = L::bitW - 8;
-            const int bx = L::bitX (s, j) + (j % 2 ? 0 : L::bitW - padW), by = L::bitY (j);
+            const int bx = L::bitX (s, j), by = L::bitY (j);
             const char step[] = { '0', char ('1' + j), 0 };
             const bool on = bit (v, j);
             const Ink colour = j < length ? accent : dim;
             active += on && j < length;
-            key (c, bx, by, padW, L::bitH, on ? mix (panel, colour, 54) : well, on ? colour : rule);
-            c.center (bx, by + (L::bitH - capControl) / 2, padW, step, on ? colour : dim, control);
+            key (c, bx, by, L::bitW, L::bitH, on ? mix (panel, colour, 54) : well, on ? colour : rule);
+            c.center (bx, by + (L::bitH - capControl) / 2, L::bitW, step, on ? colour : dim, control);
         }
         std::snprintf (text, sizeof (text), "%d of %d on", active, length);
         c.center (x, L::hintY, w, text, muted);

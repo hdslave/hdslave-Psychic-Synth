@@ -356,7 +356,7 @@ void testDescriptorAndExtensions()
     CHECK (factory->get_plugin_count (factory) == 1);
     const auto* d = factory->get_plugin_descriptor (factory, 0);
     CHECK (d && std::strcmp (d->id, "com.hdslave.psychic") == 0);
-    CHECK (d && std::strcmp (d->version, "0.3.3-sp16.5") == 0);
+    CHECK (d && std::strcmp (d->version, "0.3.3-sp16.6") == 0);
     Inst i;
     CHECK (i.screen->struct_size >= sizeof (sixteen_plugin_screen_t) && i.screen->version == SIXTEEN_SCREEN_VERSION);
     CHECK (i.p->get_extension (i.p, CLAP_EXT_REMOTE_CONTROLS_COMPAT) == i.remote);
@@ -1448,7 +1448,8 @@ void testBugRegressions()
         i.flush ({ { ParamId::vcoEg1Amt, 1.0 } });
         CHECK (i.render (s, true, rects, 16, 1040) == 1);
         const int cx = L::slotCentre (1);
-        CHECK (s.px[(size_t) (L::faderY * s.stride + cx)] == 0xff0c0b1b);
+        CHECK (s.px[(size_t) (L::faderY * s.stride + cx)] == 0xfff7f7ff); // center mark
+        CHECK (s.px[(size_t) (L::faderY * s.stride + cx - 2)] == 0xff0c0b1b);
         CHECK (s.px[(size_t) ((L::faderY - 4) * s.stride + cx)] == 0xffb5a4ff); // EG1 is lavender
         CHECK (s.px[(size_t) ((L::faderY - 9) * s.stride + cx)] == 0xff1c1c32);
         i.close();
@@ -1493,13 +1494,14 @@ void testStripAlignment()
         for (int slot = 0; slot < 6; ++slot)
         {
             const int cx = L::slotCentre (slot), y = L::slotY0;
-            // Measure the panel itself between the title and plot. The two end
-            // strips have less touch space, but must have the same visual margins.
+            // Measure the panel itself between the title and plot. Its left
+            // and right margins must match, including on the two end strips.
             int leftEdge = s.w, rightEdge = -1;
             for (int x = L::divider (slot); x < L::divider (slot + 1); ++x)
                 if (s.px[size_t ((y + 26) * s.stride + x)] == 0xff1c1c32)
                     leftEdge = std::min (leftEdge, x), rightEdge = x + 1;
-            CHECK (cx - leftEdge == rightEdge - cx && rightEdge - leftEdge == L::panelW);
+            CHECK (cx - leftEdge == rightEdge - cx && rightEdge - leftEdge == L::panelW (slot));
+            CHECK (rightEdge - leftEdge == (slot == 0 || slot == 5 ? 96 : 128));
             // The dark plot is bounded by its well. Text, caps and gate pads
             // all have brighter pixels than the strip background.
             auto checkBand = [&] (const char* name, int top, int bottom, bool well = false) {
@@ -1529,9 +1531,23 @@ void testStripAlignment()
                 continue;
             }
             checkBand ("plot", 27, 63, true);
+            // A combined bounding box can be centered even with an off-center
+            // cap between the tick marks. Check the actual ink on both sides.
+            auto checkFader = [&] {
+                bool symmetric = true;
+                for (int row = L::faderY - 8; row <= L::faderY + L::faderTravel + 8; ++row)
+                {
+                    const auto* mid = s.px.data() + row * s.stride + cx;
+                    for (int dx = 0; dx < cx - leftEdge; ++dx)
+                        if (mid[-1 - dx] != mid[dx]) symmetric = false;
+                }
+                CHECK (symmetric);
+            };
             checkBand ("fader", 67, 171);
+            checkFader();
             CHECK (i.touch (SIXTEEN_TOUCH_DOWN, cx, y + 20));
             CHECK (i.render (s, false, rects) > 0);
+            checkFader();
             checkBand ("held title", 3, 25);
             checkBand ("held value", 27, 63);
             checkBand ("held hint", 174, 194);

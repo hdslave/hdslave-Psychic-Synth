@@ -36,11 +36,17 @@ constexpr int slotCentre (int s) { return ((92 + 219 * s - 16) * 5 + 4) / 8; }
 constexpr int divider (int s) { return s == 0 ? 0 : s == 6 ? width : (slotCentre (s - 1) + slotCentre (s) + 1) / 2; }
 constexpr int slotX (int s) { return divider (s) + 3; }
 constexpr int slotW (int s) { return divider (s + 1) - divider (s) - 6; }
-// The host clips the first and last touch regions. Give every visible panel
-// the same symmetric bounds around its knob, independent of the hit regions.
-constexpr int panelW = 2 * slotCentre (0), plotW = 80, captionW = 88;
-constexpr int panelX (int s) { return slotCentre (s) - panelW / 2; }
-static_assert (panelX (0) == 0 && panelX (5) + panelW == width && captionW <= panelW);
+// Expand each panel equally on both sides of the encoder. At the two screen
+// edges the available half width is smaller. Clipping a full panel would
+// put its fader off center. Touch and redraw boundaries remain unchanged.
+constexpr int panelHalf (int s)
+{
+    return s == 0 ? slotCentre (s) : s == 5 ? width - slotCentre (s) : 64;
+}
+constexpr int panelW (int s) { return 2 * panelHalf (s); }
+constexpr int panelX (int s) { return slotCentre (s) - panelHalf (s); }
+constexpr int plotW = 80, captionW = 88;
+static_assert (panelX (0) == 0 && panelX (5) + panelW (5) == width && captionW <= panelW (0));
 static_assert (slotCentre (0) - plotW / 2 >= slotX (0) &&
                slotCentre (5) + plotW / 2 <= slotX (5) + slotW (5));
 constexpr int bitW = 48, bitH = 29;
