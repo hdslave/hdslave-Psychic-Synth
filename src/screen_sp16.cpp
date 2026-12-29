@@ -853,12 +853,14 @@ void ScreenSp16::paintHeader (const Canvas& c) const
     c.center (L::clockX, 26, L::runX - L::clockX, quantizeChoices[int (live[quantize])], muted);
     const bool running = live[run] >= 0.5f;
     key (c, L::runX, L::runY, L::runW, L::runH, running ? mint : panel, running ? mint : rule);
+    const char* label = running ? "RUN" : "STOP";
+    const int start = L::runX + (L::runW - 18 - Canvas::measure (label, control)) / 2;
     if (running)
         for (int i = 0; i < 10; ++i)
-            c.box (L::runX + 14 + i, 16 + i * 2 / 3, 1, 14 - 2 * (i * 2 / 3), ground);
+            c.box (start + i, 16 + i * 2 / 3, 1, 14 - 2 * (i * 2 / 3), ground);
     else
-        c.box (L::runX + 11, 18, 10, 10, pink);
-    c.text (L::runX + 30, 17, running ? "RUN" : "STOP", running ? ground : light, control);
+        c.box (start, 18, 10, 10, pink);
+    c.text (start + 18, 17, label, running ? ground : light, control);
 }
 
 // The playhead and the voltage it left behind are independent. Even a rewrite at the
@@ -887,7 +889,7 @@ void ScreenSp16::paintFlowLane (const Canvas& c, int s) const
     c.text (19, y + 37, text, muted, control);
     c.text (66, y + 38, "HELD", ink);
     std::snprintf (text, sizeof (text), "%+.2f V", heldCv[s] * 5);
-    c.right (186, y + 36, text, light, control);
+    c.right (186, y + 37, text, light, control);
     arrow (c, 200, L::flowPitchX - 4, y + 30, ink);
 
     // Both destinations take the same ranged and quantized CV. Show only the
@@ -947,8 +949,8 @@ void ScreenSp16::paintFlowAudio (const Canvas& c) const
     char text[40];
     auto block = [&] (int x, int w, const char* title, const char* detail, Ink ink) {
         key (c, x, y, w, h, panel, rule);
-        c.center (x, y + 14, w, title, ink, control);
-        c.center (x, y + 39, w, detail, light, control);
+        c.center (x, y + 16, w, title, ink, control);
+        c.center (x, y + 41, w, detail, light, control);
     };
     std::snprintf (text, sizeof (text), "FM %.0f%%", live[fmAmt] * 100);
     block (8, 128, "MIXER", silent ? "All muted" : text, silent ? pink : lavender);
@@ -1372,16 +1374,20 @@ void fader (const Canvas& c, int cx, int y, const Param& p, float norm, Ink colo
 void ScreenSp16::paintSlot (const Canvas& c, int s) const
 {
     clear (c);
-    const int x = L::slotX (s), y = L::slotY0, w = L::slotW (s), cx = L::slotCentre (s);
+    const int cx = L::slotCentre (s), y = L::slotY0;
+    constexpr int w = L::plotW;
+    const int x = cx - w / 2;
     const uint32_t id = pages[page()].ids[s];
     const Param& p = parameter (id);
     const bool held = drag != Drag::none && slot == s;
     const int lane = sourceLane (id);
     const Ink accent = stripInk (id, lane);
-    key (c, x, y, w, L::slotH, held ? mix (well, accent, 24) : panel, held ? accent : rule);
+    const int left = L::divider (s), right = L::divider (s + 1);
+    c.box (left, y, right - left, L::slotH, held ? mix (well, accent, 24) : panel);
+    if (s) c.box (left, y + 6, 1, L::slotH - 12, rule);
     const float v = live[id], norm = (v - p.min) / (p.max - p.min);
     const int mid = y + 23;
-    c.rounded (x + 4, y + 4, w - 8, 39, 4, well);
+    c.rounded (x, y + 4, w, 39, 4, well);
     c.box (cx - 40, mid, 80, 1, rule);
     if (id == egTrigMix || id == blend)
     {
@@ -1446,8 +1452,8 @@ void ScreenSp16::paintSlot (const Canvas& c, int s) const
     {
         // The finger may cover the knob row. Keep the precise value visible until release.
         formatParam (p, v, text, sizeof (text));
-        const auto size = Canvas::measure (text, large) <= w - 12 ? large :
-                          Canvas::measure (text, control) <= w - 12 ? control : sp16::Label;
+        const auto size = Canvas::measure (text, large) <= w ? large :
+                          Canvas::measure (text, control) <= w ? control : sp16::Label;
         c.center (x, y + (size == large ? 55 : 58), w, text, accent, size);
     }
     else
@@ -1469,7 +1475,7 @@ void ScreenSp16::paintSlot (const Canvas& c, int s) const
         }
         if (id == eg2Decay && live[drone]) hint.effect = "Drone is on";
         if (id == noiseTone && live[noiseLevel] == 0) hint.effect = "Noise muted";
-        const auto size = Canvas::measure (hint.title, control) <= w - 8 ? control : sp16::Label;
+        const auto size = Canvas::measure (hint.title, control) <= w ? control : sp16::Label;
         c.center (x, y + 49, w, hint.title, light, size);
         c.center (x, y + 67, w, hint.effect, accent);
     }

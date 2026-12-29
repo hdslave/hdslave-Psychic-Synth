@@ -356,7 +356,7 @@ void testDescriptorAndExtensions()
     CHECK (factory->get_plugin_count (factory) == 1);
     const auto* d = factory->get_plugin_descriptor (factory, 0);
     CHECK (d && std::strcmp (d->id, "com.hdslave.psychic") == 0);
-    CHECK (d && std::strcmp (d->version, "0.3.3-sp16.3") == 0);
+    CHECK (d && std::strcmp (d->version, "0.3.3-sp16.4") == 0);
     Inst i;
     CHECK (i.screen->struct_size >= sizeof (sixteen_plugin_screen_t) && i.screen->version == SIXTEEN_SCREEN_VERSION);
     CHECK (i.p->get_extension (i.p, CLAP_EXT_REMOTE_CONTROLS_COMPAT) == i.remote);
@@ -1474,6 +1474,62 @@ void testBugRegressions()
     }
 }
 
+// Measure the painted pixels against the six host knob axes. The outer hit
+// areas end at the display edge, so their midpoints are not the knob axes.
+void testStripAlignment()
+{
+    resetLog();
+    Inst i;
+    i.open();
+    Surface s;
+    std::vector<sixteen_screen_rect_t> rects;
+    for (int page = 0; page < 12; ++page)
+    {
+        i.showPage (page);
+        CHECK (i.render (s, true, rects) == 1);
+        for (int slot = 0; slot < 6; ++slot)
+        {
+            const int cx = L::slotCentre (slot), y = L::slotY0;
+            // The dark plot is bounded by its well. Text, caps and gate pads
+            // all have brighter pixels than the strip background.
+            auto checkBand = [&] (const char* name, int top, int bottom, bool well = false) {
+                int left = s.w, right = -1;
+                for (int row = y + top; row < y + bottom; ++row)
+                {
+                    const int start = L::slotX (slot) + 2;
+                    for (int x = start; x < start + L::slotW (slot) - 4; ++x)
+                    {
+                        const uint32_t px = s.px[size_t (row * s.stride + x)];
+                        if (well ? px == 0xff111325 : ((px >> 8) & 255) >= 80)
+                            left = std::min (left, x), right = std::max (right, x);
+                    }
+                }
+                // Allow for glyph side bearings, antialiasing and odd widths.
+                const double error = (left + right + 1) * .5 - cx;
+                const bool aligned = right >= left && std::abs (error) <= (well ? .5 : 2.0);
+                if (! aligned)
+                    std::printf ("page %d strip %d %s offset %.1f px\n", page, slot + 1, name, error);
+                CHECK (aligned);
+            };
+            checkBand ("plot", 5, 42, true);
+            if ((page == 6 || page == 7) && slot == 4)
+            {
+                checkBand ("gates", 54, 188);
+                continue;
+            }
+            checkBand ("title", 46, 64);
+            checkBand ("hint", 65, 80);
+            checkBand ("fader", 81, 191);
+            CHECK (i.touch (SIXTEEN_TOUCH_DOWN, cx, y + 20));
+            CHECK (i.render (s, false, rects) > 0);
+            checkBand ("held value", 46, 80);
+            CHECK (i.touch (SIXTEEN_TOUCH_UP, cx, y + 20));
+            i.flush();
+        }
+    }
+    i.close();
+}
+
 // Pictures of the page for the control guide.
 void capture()
 {
@@ -1567,6 +1623,7 @@ int main (int argc, char** argv)
         { "minimal host", testMinimalHost },
         { "version 1", testVersion1 },
         { "bug regressions", testBugRegressions },
+        { "strip alignment", testStripAlignment },
         { "captures", capture },
     };
     for (const auto& [name, run] : tests)

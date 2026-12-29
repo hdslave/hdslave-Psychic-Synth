@@ -4,7 +4,7 @@
 namespace psychic::sp16::layout
 {
 constexpr int width = 780, height = 285;
-constexpr int headerH = 46, mastX = 8, mastY = 3;
+constexpr int headerH = 46, mastX = 8, mastY = 5; // center the visible ink, including the eye, on the tab row
 constexpr int tabX = 231, tabY = 6, tabW = 79, tabH = 34, tabPitch = 83, tabCount = 3;
 constexpr int flowX = tabX + tabPitch * tabCount, clockX = flowX + tabPitch, runX = 694, runY = 6, runW = 78, runH = 34;
 
@@ -27,6 +27,11 @@ constexpr int slotCentre (int s) { return ((92 + 219 * s - 16) * 5 + 4) / 8; }
 constexpr int divider (int s) { return s == 0 ? 0 : s == 6 ? width : (slotCentre (s - 1) + slotCentre (s) + 1) / 2; }
 constexpr int slotX (int s) { return divider (s) + 3; }
 constexpr int slotW (int s) { return divider (s + 1) - divider (s) - 6; }
+// Only the hit rectangles reach the outer edges. Keep all six plots and
+// their text centered over the fader, even when its strip is asymmetric.
+constexpr int plotW = 88;
+static_assert (slotCentre (0) - plotW / 2 >= slotX (0) &&
+               slotCentre (5) + plotW / 2 <= slotX (5) + slotW (5));
 constexpr int bitW = 48, bitH = 29;
 constexpr int bitX (int s, int k) { return slotCentre (s) - 51 + (k % 2) * 54; }
 constexpr int bitY (int k) { return slotY0 + 55 + (k / 2) * 34; }
