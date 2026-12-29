@@ -2,9 +2,9 @@
 
 **Download** · [MPC Sample 0.3.3](https://github.com/hdslave/hdslave-Psychic-Synth/releases/download/v0.3.3/hdslave-Psychic-MPC-Sample-v0.3.3.zip) · [SP-16 0.3.5-sp16.1](https://github.com/hdslave/hdslave-Psychic-Synth/releases/download/sp16-v0.3.5-sp16.1/Psychic-0.3.5-sp16.1-SP-16.zip)
 
-> **Work in progress.**
+> On SP-16, **Run** switches the pads between step previews and pitched notes. [See the six-knob banks and touch controls](docs/control-guides/sp16/README.md).
 
-**A generative analog-style dual-sequencer synthesizer (Labyrinth panel & flow) as a CLAP plug-in for the Akai MPC Sample.**
+**A generative analog-style synthesizer with two sequencers for MPC Sample, DriftOS on SP-16, macOS and Windows.**
 
 <table>
   <tr>
@@ -417,11 +417,18 @@ guards) and version 0.3.3 leave all 63 fingerprints as they were: no scenario lo
 
 ## Build for SP-16
 
-Version **0.3.5-sp16.1** is the edition for the SP-16 running DriftOS (32-bit ARM Linux, Cortex-A9).
+Version **0.3.5-sp16.2** is the edition for the SP-16 running DriftOS (32-bit ARM Linux, Cortex-A9).
+
+- **Run off** · The most recent key sets the pitch. Release it to return to the previous held key.
+- **Run on** · A pad previews a step and its bank octave. After the final release, a decaying note keeps its pitch and the next strike uses the sequence again. Drone returns immediately.
+- **Stop** · CC 123 releases held notes. CC 120 cuts the sound. Reset just before a loop places the next clock on step one.
+- **Knobs** · If DriftOS shows another bank, tap the current bank again to bring back its six controls.
+
 It is built from these sources with `PSYCHIC_SP16` defined. The engine, the CLAP id, the parameters (ids, ranges and
 choices), presets and state format match MPC 0.3.5. Both editions read saves from 0.3.3.
-Loading a patch or deactivating the plug-in cancels any finger edits and exits DRAW. The next tap
-selects a step without overwriting its voltage. The host receives one end for each open gesture.
+Loading a patch discards pending edits. Deactivation keeps the last fader positions and drops pending button presses.
+Either action exits DRAW, so the next tap selects a step without overwriting its voltage. The host receives one end for
+each open gesture. A touch waiting in the queue cannot overwrite a newer value from the host.
 The SP-16 define adds the SP-16 page (`org.sixteen.screen/2`, and `/1` for older hosts), twelve `clap.remote-controls` pages
 for the encoders, a timer for the page's animation, and the ARM flush-to-zero setting. Nothing in the MPC build
 changes with it. The [SP-16 control guide](docs/control-guides/sp16/README.md)
@@ -467,6 +474,10 @@ That builds `build/Psychic-sp16.clap` for the unit and an arm64 Linux copy for t
 - the fingerprint against `tests/fingerprint-sp16.txt`. The 32-bit build rounds differently, so its 63 hashes are its
   own (all 63 differ from the MPC list); `make sp16-fingerprint-update` writes them.
 
+In 0.3.5-sp16.2, 13 random cases and three pad cases changed after note release. The earlier build held a key or
+pad shift into the next strike. All 63 renders match the previous version with note-offs omitted. All 33 cases
+that send a note-off also match up to the first release.
+
 The panel tests catch missing gesture ends, duplicate page IDs, missing dirty rectangles and timers left
 registered. They also cover reactivation during a drag and a full event queue at the start of a gesture.
 
@@ -478,19 +489,23 @@ Package the ZIP with the sp16plugins packager. Its contents are dragged into the
 and the `Psychic` folder with the control guide and every licence in `docs/`.
 
 ```sh
-tools/package-sp16.sh ~/src/sp16plugins build/Psychic-sp16.clap build/Psychic-0.3.5-sp16.1-SP-16.zip
+tools/package-sp16.sh ~/src/sp16plugins build/Psychic-sp16.clap build/Psychic-0.3.5-sp16.2-SP-16.zip
 ```
 
-**Cost on the SP-16.** Guest instructions per audio callback of the unit binary under qemu-arm as a Cortex-A9, at
-44.1 kHz in 64-frame blocks and 120 BPM, from `tools/bench-sp16.sh` (the patches of `tools/bench.sh`, 4 seconds each).
-A 64-frame block lasts 1,451 µs.
+**SP-16 cost under emulation**
 
-| Case | 0.3.3-sp16.7 average | 0.3.3-sp16.7 highest | 0.3.5-sp16.1 average | 0.3.5-sp16.1 highest |
+The Cortex-A9 build ran under qemu-arm at 44.1 kHz, 64 frames per callback and 120 BPM.
+Each case in `tools/bench-sp16.sh` covers 2,756 consecutive callbacks. The table reports guest instructions per callback.
+
+| Case | 0.3.5-sp16.1 average | 0.3.5-sp16.1 highest | 0.3.5-sp16.2 average | 0.3.5-sp16.2 highest |
 |---|---:|---:|---:|---:|
-| Everything busy (the patch above) | 61,520.9 | 71,235 | 60,283.4 | 70,660 |
-| The default patch at 1/16 with a little Corrupt | 54,187.3 | 59,196 | 52,620.0 | 57,458 |
-| The same with Cutoff and Fold moving every 16 frames | 59,210.0 | 63,457 | 58,961.3 | 63,031 |
-| Stopped | 981.6 | 982 | 929.6 | 930 |
+| Everything busy (the patch above) | 60,283.4 | 70,660 | 60,192.5 | 70,776 |
+| The default patch at 1/16 with a little Corrupt | 52,620.0 | 57,458 | 52,618.9 | 57,540 |
+| The same with Cutoff and Fold moving every 16 frames | 58,961.3 | 63,031 | 59,040.4 | 63,132 |
+| Stopped | 929.6 | 930 | 930.6 | 931 |
+
+The ARM pitch and cutoff calculation skips a sign correction on a rounded exponent that immediately becomes an integer.
+The math tests compare the result with the previous calculation under all four rounding modes, with flush-to-zero both on and off.
 
 When the controls have settled, the voice reuses the same coefficients until the next clock, event or
 block boundary. Moving controls retain their eight-frame update interval. Play and write heads skip

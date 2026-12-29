@@ -10,7 +10,9 @@ Psychic has one voice and two eight-step sequencers. A can move the main pitch a
 2. In DriftOS, open **TRACK MENU** on an unused track. Set **TRACK TYPE** to **PLUGIN**, choose **SELECT PLUGIN → hdslave Psychic**, then tap **OPEN UI**.
 3. Press **PLAY**. The sequencers follow the host's tempo and song position. Tap **RUN** at top right to stop the two sequencers, then **STOP** to start them again. The host transport keeps its own state.
 
-Psychic makes its own notes from the two sequencers. Notes from the pads or MIDI play it too. With Run on, notes 36–43 play SEQ A's eight steps and 44–51 SEQ B's, and each 16 notes higher or lower move them an octave (at most three up and two down). With Run off, a note transposes the voice by its distance from note 60 and strikes it. This has not yet been tried with the SP-16's own pads.
+Psychic makes its own notes from the two sequencers. Notes from the pads or MIDI play it too. With Run on, notes 36–43 play SEQ A's eight steps and 44–51 SEQ B's, and each 16 notes higher or lower move them an octave (at most three up and two down). With Run off, a note transposes the voice by its distance from note 60 and strikes it. Hold two keys and release the newer one to return to the first. Let go of the last key and the next strike returns to the pattern. A fading hit keeps its pitch. Drone follows the release immediately.
+
+**Stop and silence** · All Notes Off (CC 123) releases the keys and lets tails ring. All Sound Off (CC 120) also cuts the envelopes and Drone. Tap the current bank again to bring its six controls back to the hardware knobs. These changes have been checked in the test host. Physical pad testing is pending.
 
 ## Follow a sound in FLOW
 

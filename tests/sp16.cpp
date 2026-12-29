@@ -106,8 +106,10 @@ struct Out
     std::vector<Event> list;
     std::set<clap_id> open;
     int unbalanced = 0;
+    bool blockBegin = false;
     clap_output_events events { this, [] (const clap_output_events* o, const clap_event_header* h) {
         auto& self = *static_cast<Out*> (o->ctx);
+        if (self.blockBegin && h->type == CLAP_EVENT_PARAM_GESTURE_BEGIN) return false;
         if (h->space_id != CLAP_CORE_EVENT_SPACE_ID) return true;
         if (h->type == CLAP_EVENT_PARAM_VALUE)
         {
@@ -356,7 +358,7 @@ void testDescriptorAndExtensions()
     CHECK (factory->get_plugin_count (factory) == 1);
     const auto* d = factory->get_plugin_descriptor (factory, 0);
     CHECK (d && std::strcmp (d->id, "com.hdslave.psychic") == 0);
-    CHECK (d && std::strcmp (d->version, "0.3.5-sp16.1") == 0);
+    CHECK (d && std::strcmp (d->version, "0.3.5-sp16.2") == 0);
     Inst i;
     CHECK (i.screen->struct_size >= sizeof (sixteen_plugin_screen_t) && i.screen->version == SIXTEEN_SCREEN_VERSION);
     CHECK (i.p->get_extension (i.p, CLAP_EXT_REMOTE_CONTROLS_COMPAT) == i.remote);
@@ -448,6 +450,9 @@ void testNavigation()
     // Selector: on a bank tab it moves through the banks; push goes to the next tab.
     i.showPage (5);
     i.showPage (0);
+    hostLog.suggested.clear();
+    i.tap (L::chipX0 + 5, L::chipY + L::chipH / 2);
+    CHECK (hostLog.suggested.size() == 1 && lastSuggested() == 1);
     hostLog.suggested.clear();
     CHECK (i.screen->selector_turn (i.p, 1));
     CHECK (lastSuggested() == 2);
@@ -1468,6 +1473,40 @@ void testBugRegressions()
         CHECK (s.px[(size_t) (L::faderY * s.stride + cx - 2)] == 0xff0c0b1b);
         CHECK (s.px[(size_t) ((L::faderY - 4) * s.stride + cx)] == 0xffb5a4ff); // EG1 is lavender
         CHECK (s.px[(size_t) ((L::faderY - 9) * s.stride + cx)] == 0xff1c1c32);
+        i.close();
+    }
+
+    // Deactivation keeps a completed fader change. A later host value wins even if BEGIN was refused.
+    for (bool blocked : { false, true })
+    {
+        Inst i;
+        i.open();
+        i.showPage (0);
+        const int x = L::slotCentre (0), y = L::slotY0 + 40;
+        const double before = i.get (ParamId::vcoFreq);
+        CHECK (i.touch (SIXTEEN_TOUCH_DOWN, x, y));
+        CHECK (i.touch (SIXTEEN_TOUCH_MOVE, x, y - 30));
+        CHECK (i.touch (SIXTEEN_TOUCH_UP, x, y - 30));
+        const double edited = i.get (ParamId::vcoFreq);
+        CHECK (edited != before);
+        if (blocked)
+        {
+            i.out.blockBegin = true;
+            i.flush ({ { ParamId::vcoFreq, 0.8 } });
+            i.out.blockBegin = false;
+        }
+        else
+        {
+            const auto saved = i.save();
+            i.p->stop_processing (i.p);
+            i.p->deactivate (i.p);
+            CHECK (i.save() == saved);
+            CHECK (i.p->activate (i.p, 44100.0, 1, 256));
+            CHECK (i.p->start_processing (i.p));
+        }
+        i.flush();
+        CHECK (std::fabs (i.get (ParamId::vcoFreq) - (blocked ? 0.8 : edited)) < 1e-6);
+        CHECK (i.out.open.empty() && ! i.out.unbalanced);
         i.close();
     }
 

@@ -110,6 +110,7 @@ struct Plugin
         Screen::Edit edit;
         uint64_t frame;
         uint8_t gesture;
+        unsigned generation = 0;
         Command() = default;
         Command (const Screen::Edit& e, uint64_t f, uint8_t g = 0) : edit (e), frame (f), gesture (g) {}
     };
@@ -141,6 +142,10 @@ struct Plugin
     // press's 500 ms in frames and the reported tail.
     std::atomic<uint64_t> audioFrames { 0 };
     std::atomic<double> sampleRate { 48000.0 };
+#ifdef PSYCHIC_SP16
+    // A delayed BEGIN must not let an old touch overtake subsequent automation.
+    std::atomic<unsigned> hostGeneration[paramCount] {};
+#endif
 };
 
 Plugin& of (const clap_plugin* p) { return *static_cast<Plugin*> (p->plugin_data); }
@@ -382,6 +387,9 @@ void handle (Plugin& p, const clap_event_header* e, const clap_output_events* ou
             // still goes: each press is released.
             if (info.kind != Kind::button) p.resend[index] = false;
             p.hostSet[index] = true;
+#ifdef PSYCHIC_SP16
+            p.hostGeneration[index].fetch_add (1, std::memory_order_relaxed);
+#endif
             if (info.kind == Kind::button)
             {
                 // A press acts once; the button then reports itself released (kept if the host refuses it).
@@ -399,6 +407,35 @@ void handle (Plugin& p, const clap_event_header* e, const clap_output_events* ou
             p.engine.set (info.id, value);
             break;
         }
+#ifdef PSYCHIC_SP16
+        case CLAP_EVENT_NOTE_ON:
+        case CLAP_EVENT_NOTE_OFF:
+        case CLAP_EVENT_NOTE_CHOKE:
+        {
+            if (e->size < sizeof (clap_event_note)) break;
+            const auto& n = *reinterpret_cast<const clap_event_note*> (e);
+            if (n.port_index < -1 || n.port_index > 0 || n.channel < -1 || n.channel > 15 || n.key < -1 || n.key > 127 || n.note_id < -1) break;
+            if (e->type == CLAP_EVENT_NOTE_ON)
+            {
+                if (n.port_index == 0 && n.channel >= 0 && n.key >= 0 && n.velocity >= 0.0 && n.velocity <= 1.0)
+                    p.engine.note (n.key, (float) n.velocity, n.note_id, n.channel);
+            }
+            else p.engine.noteOff (n.key, n.note_id, n.channel, e->type == CLAP_EVENT_NOTE_CHOKE);
+            break;
+        }
+        case CLAP_EVENT_MIDI:
+        {
+            if (e->size < sizeof (clap_event_midi)) break;
+            const auto& m = *reinterpret_cast<const clap_event_midi*> (e);
+            if (m.port_index != 0) break;
+            const int type = m.data[0] & 0xf0, channel = m.data[0] & 15, key = m.data[1] & 127, value = m.data[2] & 127;
+            if (type == 0x90 && value) p.engine.note (key, value / 127.0f, -1, channel);
+            else if (type == 0x80 || type == 0x90) p.engine.noteOff (key, -1, channel);
+            else if (type == 0xb0 && value == 0 && (key == 120 || key == 123))
+                p.engine.noteOff (-1, -1, -1, key == 120);
+            break;
+        }
+#else
         case CLAP_EVENT_NOTE_ON:
         {
             const auto* n = reinterpret_cast<const clap_event_note*> (e);
@@ -439,6 +476,7 @@ void handle (Plugin& p, const clap_event_header* e, const clap_output_events* ou
             }
             break;
         }
+#endif
         default: break;
     }
 }
@@ -462,9 +500,36 @@ bool hostSetsLater (const clap_input_events* in, clap_id id, bool settingsIn)
 // and later edits wait behind it. A value the host's output queue refuses is kept for retryPageValues, which sends it
 // after the call's own events. One the host sets itself later in the same call is not told: the host's is the last
 // the engine takes, and telling the page's older one would leave the host showing it.
+#ifdef PSYCHIC_SP16
+// Called under the exchange lock. Keep bracket events even when their value is obsolete.
+void discardSuperseded (Plugin& p)
+{
+    unsigned kept = p.taken;
+    for (unsigned n = p.taken; n != p.written; ++n)
+    {
+        const auto& cmd = p.commands[n % Plugin::pageCapacity];
+        if (! cmd.edit.press && ! cmd.gesture)
+        {
+            const int i = paramIndex (cmd.edit.id);
+            if (cmd.generation != p.hostGeneration[i].load (std::memory_order_relaxed))
+            {
+                if (! --p.edits[i].queued) p.feed.preview[i].store (ScreenFeed::noEdit, std::memory_order_release);
+                continue;
+            }
+        }
+        if (kept != n) p.commands[kept % Plugin::pageCapacity] = cmd;
+        ++kept;
+    }
+    p.written = kept;
+}
+#endif
+
 void takePageCommands (Plugin& p, const clap_input_events* in, const clap_output_events* out, bool allowPress)
 {
     if (!p.pageWaiting.load (std::memory_order_acquire) || !tryLockAudio (p)) return;
+#ifdef PSYCHIC_SP16
+    if (! allowPress) discardSuperseded (p);
+#endif
     bool refused = false;
     while (p.taken != p.written)
     {
@@ -532,6 +597,9 @@ void takePageCommands (Plugin& p, const clap_input_events* in, const clap_output
 void retryPageValues (Plugin& p, const clap_output_events* out, uint32_t time)
 {
     if (!p.pageWaiting.load (std::memory_order_acquire) || !tryLockAudio (p)) return;
+#ifdef PSYCHIC_SP16
+    discardSuperseded (p);
+#endif
     bool refused = false;
     for (uint32_t i = 0; i < paramCount; ++i)
     {
@@ -678,19 +746,28 @@ bool readAll (const clap_istream* s, void* data, uint64_t size)
 
 // Under the main-thread exchange. Discard values and presses but keep the gesture brackets
 // already promised to the host. Only an accepted BEGIN reserves room for an END.
+#ifdef PSYCHIC_SP16
+void cancelPageEdits (Plugin& p, bool keepValues = false)
+#else
 void cancelPageEdits (Plugin& p)
+#endif
 {
 #ifdef PSYCHIC_SP16
     p.screen16.cancelDrag();
     unsigned kept = p.taken;
     for (unsigned n = p.taken; n != p.written; ++n)
-        if (p.commands[n % Plugin::pageCapacity].gesture)
+        if (p.commands[n % Plugin::pageCapacity].gesture || (keepValues && ! p.commands[n % Plugin::pageCapacity].edit.press))
             p.commands[kept++ % Plugin::pageCapacity] = p.commands[n % Plugin::pageCapacity];
     p.written = kept;
     if (p.gesture16)
     {
         p.commands[p.written++ % Plugin::pageCapacity] = Plugin::Command ({ p.gestureId16, 0.0f, false }, 0, 2);
         p.gesture16 = false;
+    }
+    if (keepValues)
+    {
+        if (p.taken != p.written) p.pageWaiting.store (true, std::memory_order_release);
+        return;
     }
 #else
     p.taken = p.written;
@@ -935,9 +1012,13 @@ void clearPlaying16 (Plugin& p)
 void pluginDeactivate (const clap_plugin* plugin)
 {
     auto& p = of (plugin);
-    // A press or drag from the old activation must not fire over the next host values.
+    // A press from the old activation must not fire over the next host values.
     lockMain (p);
+#ifdef PSYCHIC_SP16
+    cancelPageEdits (p, true); // preserve the fader values a state save already sees
+#else
     cancelPageEdits (p);
+#endif
     unlock (p);
 #ifdef PSYCHIC_SP16
     clearPlaying16 (p);
@@ -1127,6 +1208,9 @@ bool screenInput (const void* plugin, const melodee_screen_input_t* input)
             p.commands[p.written++ % Plugin::pageCapacity] = {e, e.press ? p.audioFrames.load (std::memory_order_relaxed) : 0};
             if (e.press) return;
             const int i = paramIndex (e.id);
+#ifdef PSYCHIC_SP16
+            p.commands[(p.written - 1) % Plugin::pageCapacity].generation = p.hostGeneration[i].load (std::memory_order_relaxed);
+#endif
             p.feed.preview[i].store (e.value, std::memory_order_release);
             ++p.edits[i].queued;
         };
@@ -1190,6 +1274,7 @@ void apply16 (Plugin& p, const Sp16Edits& edits)
         if (! gesture && ! edit.press)
         {
             const int i = paramIndex (edit.id);
+            p.commands[(p.written - 1) % Plugin::pageCapacity].generation = p.hostGeneration[i].load (std::memory_order_relaxed);
             p.feed.preview[i].store (edit.value, std::memory_order_release);
             ++p.edits[i].queued;
         }
@@ -1304,7 +1389,7 @@ bool touch16 (const void* plugin, int32_t phase, int32_t x, int32_t y)
     const bool wasDragging = p.screen16.dragging();
     const bool used = p.screen16.touch (phase, x, y, edits);
     apply16 (p, edits);
-    suggest16 (p);
+    suggest16 (p, edits.selectedPage);
     if (! used && wasDragging && ! p.screen16.dragging()) askRedraw16 (p);
     return used;
 }

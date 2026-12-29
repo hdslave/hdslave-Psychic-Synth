@@ -63,6 +63,22 @@ __attribute__ ((noinline)) float ourRint (float x) { return psychic::rintArm (x)
 __attribute__ ((noinline)) float ourFloor (float x) { return psychic::floorArm (x); }
 __attribute__ ((noinline)) float ourClamp (float x, float lo, float hi) { return psychic::clampf (x, lo, hi); }
 
+namespace reference {
+using namespace psychic;
+__attribute__ ((noinline)) float originalExp2 (float x)
+{
+    x = clampf (x, -40.0f, 40.0f); // the documented span, enforced (out-of-span bits would not be a float at all)
+    const float xi = rintSmall (x), f = x - xi;
+    const float p = 1.0f + f * (0.69314718f + f * (0.24022651f + f * (0.05550411f + f * (0.00961813f + f * 0.00133336f))));
+    const int32_t bits = ((int32_t) xi + 127) << 23;
+    float scale;
+    std::memcpy (&scale, &bits, sizeof (scale));
+    return p * scale;
+}
+
+}
+__attribute__ ((noinline)) float ourExp2 (float x) { return psychic::exp2Fast (x); }
+
 std::vector<float> inputs()
 {
     std::vector<float> v;
@@ -107,6 +123,12 @@ int main()
                 ++checks;
                 if (! same (ours, theirs))
                     fail ("rint", modes[mode], flush, x, 0.0f, ours, theirs);
+                if (std::fabs (x) <= 40.0f)
+                {
+                    ours = ourExp2 (x), theirs = reference::originalExp2 (x), ++checks;
+                    if (! same (ours, theirs))
+                        fail ("exp2", modes[mode], flush, x, 0.0f, ours, theirs);
+                }
                 ours = ourFloor (x), theirs = libFloor (x), ++checks;
                 if (! same (ours, theirs))
                     fail ("floor", modes[mode], flush, x, 0.0f, ours, theirs);

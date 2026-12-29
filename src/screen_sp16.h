@@ -34,6 +34,7 @@ struct Sp16Edits
 {
     static constexpr int capacity = 8 * 3; // a fast stroke can cross all eight CVs in one event
     Sp16Edit list[capacity] {};
+    bool selectedPage = false;
     int count = 0;
     void add (Sp16Edit::Kind kind, uint32_t id, float value = 0.0f)
     {
@@ -125,7 +126,7 @@ class ScreenSp16
     void sendValue (uint32_t id, float value, Sp16Edits& out);
     void standalone (uint32_t id, float value, Sp16Edits& out);
     bool touchPattern (int x, int y, Sp16Edits& out);
-    bool touchBank (int x, int y);
+    bool touchBank (int x, int y, Sp16Edits& out);
     bool touchFlow (int x, int y);
     int meter (int s) const;
     void paintFlowLane (const sp16::Canvas& c, int s) const;

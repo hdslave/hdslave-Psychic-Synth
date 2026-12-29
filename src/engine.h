@@ -40,11 +40,14 @@ inline float fminArm (float x, float y) { return x <= y || y != y ? x : y; }
 // as glibc's rintf does there; the sign of a zero result is x's. From 2^21 (never reached here: pitch, cutoff and
 // phase stay far below), and for a NaN or an infinity, it is libm's own rintf, whose fdlibm code rounds some values
 // between 2^21 and 2^22 down (2097488.75 to 2097488), so the bits stay libm's everywhere.
-inline float rintSmall (float x)
+inline float roundSmall (float x)
 {
     constexpr float big = 8388608.0f;
-    const float r = x >= 0.0f ? (x + big) - big : (x - big) + big;
-    return std::copysign (r, x);
+    return x >= 0.0f ? (x + big) - big : (x - big) + big;
+}
+inline float rintSmall (float x)
+{
+    return std::copysign (roundSmall (x), x);
 }
 inline float rintArm (float x)
 {
@@ -86,7 +89,12 @@ inline float clampf (float x, float lo, float hi) { return std::fmin (std::fmax 
 inline float exp2Fast (float x)
 {
     x = clampf (x, -40.0f, 40.0f); // the documented span, enforced (out-of-span bits would not be a float at all)
+#if defined(PSYCHIC_SP16) && defined(__arm__)
+    // The exponent becomes an integer. Either sign of zero gives the same scale and polynomial.
+    const float xi = roundSmall (x), f = x - xi;
+#else
     const float xi = rintSmall (x), f = x - xi;
+#endif
     const float p = 1.0f + f * (0.69314718f + f * (0.24022651f + f * (0.05550411f + f * (0.00961813f + f * 0.00133336f))));
     const int32_t bits = ((int32_t) xi + 127) << 23;
     float scale;
@@ -380,8 +388,15 @@ public:
         playing = false;
         reached = -1.0e300;
         heldKey = heldId = -1;
+#ifdef PSYCHIC_SP16
+        heldCount = 0;
+        releasedPads = 0;
+        sequenceHeld[0] = sequenceHeld[1] = 0.0f;
+        dropTranspose();
+#else
         if (outlived)
             dropTranspose();
+#endif
         for (auto& c : clocks)
             c = Clock {};
         for (auto& l : lanes)
@@ -431,6 +446,9 @@ public:
                 if (v >= 0.5f)
                 {
                     silenced = false;
+#ifdef PSYCHIC_SP16
+                    restorePads();
+#endif
                     if (outlived)
                         dropTranspose();
                 }
@@ -456,6 +474,13 @@ public:
         {
             case ParamId::trigger:
             case ParamId::advance:
+#ifdef PSYCHIC_SP16
+                if (id == ParamId::trigger && releasedPads)
+                {
+                    restorePads();
+                    stepped();
+                }
+#endif
                 // Trigger strikes; after a note held through a load it first lands on the loaded pitch. Advance moves
                 // both play heads (and their write heads) on a bit, without playing; not while running.
                 // One call of stepped() serves both: a second one here changes how the MPC build's compiler fuses the
@@ -503,8 +528,22 @@ public:
     // running, triggers both envelopes at its velocity. A change of Run or Quantize reaches it through set() (dirty:
     // the targets are worked out again at the next control tick, as for any knob).
     // `id`: the host's note id (-1: none), for its release.
+#ifdef PSYCHIC_SP16
+    void note (int key, float velocity, int32_t id = -1, int channel = 0)
+#else
     void note (int key, float velocity, int32_t id = -1)
+#endif
     {
+#ifdef PSYCHIC_SP16
+        restorePads();
+        // Bounded last-note priority, including overlapping ids on the same key.
+        if (heldCount == maxHeld)
+        {
+            for (int i = 1; i < heldCount; ++i) held[i - 1] = held[i];
+            --heldCount;
+        }
+        held[heldCount++] = { key, channel, id, knob[ParamId::run] >= 0.5f };
+#endif
         if (knob[ParamId::run] >= 0.5f)
         {
             const PadKey pad = padOf (key);
@@ -525,6 +564,98 @@ public:
             strikeLevel (velocity);
     }
 
+#ifdef PSYCHIC_SP16
+    void restorePads()
+    {
+        if (! releasedPads) return;
+        for (int s = 0; s < 2; ++s)
+            if (releasedPads & (1u << s))
+            {
+                auto& l = lanes[s];
+                l.held = sequenceHeld[s];
+                l.octaves = l.previewLevel = 0.0f;
+                l.previewAt = ~uint64_t (0);
+            }
+        releasedPads = 0;
+        updateShift();
+#if defined(__arm__)
+        seqCvDirty = true;
+#endif
+        dirty = true;
+    }
+
+    void noteOff (int key, int32_t id = -1, int channel = -1, bool choke = false)
+    {
+        int kept = 0;
+        bool releasePitch = false, newest = false;
+        unsigned restore = 0;
+        for (int i = 0; i < heldCount; ++i)
+        {
+            const auto& h = held[i];
+            if ((key < 0 || h.key == key) && (id < 0 || h.id == id) && (channel < 0 || h.channel == channel))
+            {
+                if (h.pad) restore |= h.outputs;
+                else releasePitch = true;
+                newest = i == heldCount - 1;
+            }
+            else held[kept++] = h;
+        }
+        heldCount = kept;
+        if (choke && ((key < 0 && id < 0 && channel < 0) || (newest && ! kept))) silence();
+        if (releasePitch)
+        {
+            int i = kept - 1;
+            while (i >= 0 && held[i].pad) --i;
+            if (i >= 0)
+            {
+                heldKey = held[i].key;
+                heldId = held[i].id;
+                transpose = (float) (heldKey - transposeNote);
+            }
+            else
+            {
+                heldKey = heldId = -1;
+                // Preserve a decaying strike's pitch only until the next sound.
+                outlived = true;
+                if (eg2.idle() || silenced || knob[ParamId::drone] >= 0.5f) dropTranspose();
+            }
+        }
+        for (int s = 0; s < 2; ++s)
+        {
+            if (! (restore & (1u << s))) continue;
+            // Keep the final pad's release tail stable until a new sound.
+            bool another = false;
+            for (int i = 0; i < kept; ++i) another |= (held[i].outputs & (1u << s)) != 0;
+            if (! another && ! kept && ! silenced && ! eg2.idle() && knob[ParamId::drone] < 0.5f)
+            {
+                releasedPads |= 1u << s;
+                restore &= ~(1u << s);
+                continue;
+            }
+            auto& l = lanes[s];
+            l.held = sequenceHeld[s];
+            l.octaves = l.previewLevel = 0.0f;
+            l.previewAt = ~uint64_t (0);
+            for (int i = kept - 1; i >= 0; --i)
+                if (held[i].outputs & (1u << s))
+                {
+                    l.held = held[i].cv;
+                    l.octaves = held[i].octaves;
+                    l.previewAt = held[i].at;
+                    l.previewLevel = held[i].level;
+                    break;
+                }
+        }
+        if (restore || releasePitch)
+        {
+            updateShift();
+#if defined(__arm__)
+            seqCvDirty = true;
+#endif
+            stepped();
+        }
+    }
+#else
     // A key let go (`key` -1: every key; `id` -1: whichever note it was). The sound and the transposition stay as they
     // are: it only tells the next state or preset load whether the note that set the transposition is still held. If one
     // was loaded while it was (`outlived`), the transposition goes now, unless the note still rings: then it goes with
@@ -540,6 +671,7 @@ public:
         }
     }
 
+#endif
     // The host's silence (a choke, All Sound Off, All Notes Off): both envelopes stop and the VCAs shut, Drone
     // notwithstanding, until the next strike (a step that hits, Trigger, a note or pad), Drone turned on, or a state
     // or preset loaded opens them again. (hdslaveOS sends All Notes Off on every Stop, so a silence while Drone is
@@ -560,6 +692,9 @@ public:
     // goes (a note still held keeps its pitch until it is let go and has rung out: noteOff).
     void settle()
     {
+#ifdef PSYCHIC_SP16
+        restorePads();
+#endif
         outlived = heldKey >= 0;
         dropTranspose();
         if (dirty)
@@ -867,7 +1002,14 @@ private:
         cellOf (s, l.play, lane, bit);
         if (! ((lanes[lane].bits >> bit) & 1))
             return false;
+#ifdef PSYCHIC_SP16
+        restorePads();
+#endif
         l.held = lanes[lane].cv[bit];
+#ifdef PSYCHIC_SP16
+        sequenceHeld[s] = l.held;
+        for (int i = 0; i < heldCount; ++i) held[i].outputs &= ~(1u << s);
+#endif
         if (outlived)
             dropTranspose();
 #if defined(PSYCHIC_SP16) && defined(__arm__)
@@ -975,7 +1117,15 @@ private:
         if (knob[ParamId::run] < 0.5f) // stopped by Run, the sequences hold their places through the host's moves
             return;
         for (auto& l : lanes)
+#ifdef PSYCHIC_SP16
+        {
+            // Reset queued before a loop takes priority over the previous song offset.
+            l.aligned = ! fresh && l.aligned && l.play < 0;
+            if (fresh) l.offset = 0;
+        }
+#else
             l.aligned = false, l.offset = fresh ? 0 : l.offset;
+#endif
         // The sequences on a clock that stood for b go to where b puts them, as if b had played there: the CV is b's
         // bit's; and if the step played then was silent and b's bit is on, b sounds now (a block late at most). It
         // sounds as b does, with every sequence whose bit there is on: one that already struck on that clock (its
@@ -984,6 +1134,9 @@ private:
         for (int s = 0; s < 2; ++s)
         {
             const int c = s == 1 && ownClock2() ? 1 : 0;
+#ifdef PSYCHIC_SP16
+            if (lanes[s].aligned && lanes[s].play < 0) continue;
+#endif
             if (! stood[c])
                 continue;
             struck[s] = lanes[s].hitAt == clocks[c].at; // it sounded on the clock that played here
@@ -1048,6 +1201,14 @@ private:
             l.previewAt = now;
             l.previewLevel = velocity;
             l.held = lanes[lane].cv[bit];
+#ifdef PSYCHIC_SP16
+            auto& h = held[heldCount - 1];
+            h.outputs |= 1u << s;
+            h.cv = l.held;
+            h.octaves = octaves;
+            h.at = now;
+            h.level = velocity;
+#endif
             l.octaves = octaves;
             laneShift[s] = cvShift + octaves;
         }
@@ -1494,5 +1655,22 @@ private:
     Triangle mod;
     Svf svf;
     Decimator decimator;
+#ifdef PSYCHIC_SP16
+    // Keep note history after the voice so its inner loop retains short ARM load offsets.
+    struct HeldNote
+    {
+        int key, channel;
+        int32_t id;
+        bool pad;
+        unsigned outputs = 0;
+        float cv = 0, octaves = 0, level = 0;
+        uint64_t at = 0;
+    };
+    static constexpr int maxHeld = 128;
+    HeldNote held[maxHeld] {};
+    int heldCount = 0;
+    unsigned releasedPads = 0;
+    float sequenceHeld[2] {};
+#endif
 };
 } // namespace psychic

@@ -384,7 +384,7 @@ bool ScreenSp16::touchPattern (int x, int y, Sp16Edits& out)
     return true;
 }
 
-bool ScreenSp16::touchBank (int x, int y)
+bool ScreenSp16::touchBank (int x, int y, Sp16Edits& out)
 {
     if (y >= L::chipY && y < L::chipY + L::chipH)
     {
@@ -392,6 +392,7 @@ bool ScreenSp16::touchBank (int x, int y)
         if (x < L::chipX0 || i >= bankCount[tab])
             return false;
         bank[tab] = i;
+        out.selectedPage = true;
         return true;
     }
     for (int s = 0; s < 6; ++s)
@@ -462,6 +463,7 @@ bool ScreenSp16::touch (int phase, int x, int y, Sp16Edits& out)
                 flow = false;
                 tab = sequencer;
                 bank[tab] = 0;
+                out.selectedPage = true;
                 drawMode = false;
                 return true;
             }
@@ -470,13 +472,18 @@ bool ScreenSp16::touch (int phase, int x, int y, Sp16Edits& out)
                 {
                     flow = false;
                     tab = t;
+                    out.selectedPage = true;
                     drawMode = false;
                     return true;
                 }
             return false;
         }
-        if (flow) return touchFlow (x, y);
-        return tab == pattern ? touchPattern (x, y, out) : touchBank (x, y);
+        if (flow)
+        {
+            out.selectedPage = touchFlow (x, y);
+            return out.selectedPage;
+        }
+        return tab == pattern ? touchPattern (x, y, out) : touchBank (x, y, out);
     }
     if (drag == Drag::none || (phase != SIXTEEN_TOUCH_MOVE && phase != SIXTEEN_TOUCH_UP))
         return false;

@@ -41,6 +41,7 @@ bool debug() { return std::getenv ("PSYCHIC_DEBUG") != nullptr; }
 
 const clap_plugin_entry* entry = nullptr;
 const clap_plugin_factory* factory = nullptr;
+bool isSp16 = false;
 
 // The host side: log, and the two a preset load tells (counted); the plug-in must cope without the rest.
 int paints = 0, wakes = 0, flushes = 0;
@@ -597,7 +598,8 @@ void testPanic()
     for (int s : { 1, 2, 3, 4 })
     {
         droneRun (s, l);
-        CHECK (silentFrom (l, 2400 + 128));
+        if (isSp16 && s != 3) CHECK (l == ref);
+        else CHECK (silentFrom (l, 2400 + 128));
     }
     for (int s : { 5, 6, 7 })
     {
@@ -734,7 +736,7 @@ void testDroneAfterSilence()
         Instance a;
         a.setup ({ { "Drone", 1.0 } });
         a.render (4800, 128, l, r, stopped, [&] (uint64_t at, uint32_t, Events& e) {
-            if (at == 1280) silencer (1, e);
+            if (at == 1280) silencer (isSp16 ? 2 : 1, e);
         });
         CHECK (! soundsIn (l, 1280 + 128, 4800));
         CHECK (loadState (a, droneState));
@@ -2012,6 +2014,13 @@ void testOffsetsThroughLoops()
         a.render (384000, 128, l, r, loop, a.pressAt ({ { 30000, "Reset" } }));
         CHECK ((stepsOf (onsets (l), 12000) == std::vector<long> { 0, 3, 11, 19, 27 }));
     }
+    if (isSp16)
+    {
+        Instance a;
+        a.setup (clickPatch (a, 1));
+        a.render (384000, 128, l, r, loop, a.pressAt ({ { 30000, "Reset" }, { 185000, "Reset" } }));
+        CHECK ((stepsOf (onsets (l), 12000) == std::vector<long> { 0, 3, 11, 16, 24 }));
+    }
     // Chained, Bit Shift 2 opens a gap of a bit between the heads (SEQ 2's ahead); the loop keeps it. Only SEQ 1's
     // ring bit 1 is on: head 1 plays it on steps 0, 8; head 2 on steps 7, 15.
     {
@@ -2788,8 +2797,35 @@ void testLoadDropsTransposition()
         { "MIDI note on at 0", [] (Events& e) { e.midi (0, 0x90, 36, 0); }, false },
         { "choke", [] (Events& e) { e.note (0, CLAP_EVENT_NOTE_CHOKE, 36, 0.0); }, true },
         { "CC 120", [] (Events& e) { e.midi (0, 0xb0, 120, 0); }, true },
-        { "CC 123", [] (Events& e) { e.midi (0, 0xb0, 123, 0); }, true },
+        { "CC 123", [] (Events& e) { e.midi (0, 0xb0, 123, 0); }, ! isSp16 },
     };
+    if (isSp16)
+    {
+        Instance a;
+        a.setup (vco);
+        auto key = [&] (int k, int id, int channel, uint16_t type) {
+            send (a, [&] (Events& e) {
+                e.note (0, type, k, 0.8);
+                e.list.back().note.note_id = id;
+                e.list.back().note.channel = channel;
+            });
+        };
+        key (48, 1, 0, CLAP_EVENT_NOTE_ON);
+        key (36, 2, 1, CLAP_EVENT_NOTE_ON);
+        key (36, 3, 1, CLAP_EVENT_NOTE_ON);
+        key (36, 2, 1, CLAP_EVENT_NOTE_CHOKE);
+        key (36, -1, 0, CLAP_EVENT_NOTE_OFF);
+        CHECK (near (pitch (a), root / 4.0));
+        key (-1, 3, -1, CLAP_EVENT_NOTE_OFF);
+        CHECK (near (pitch (a), root / 2.0));
+        key (-1, -1, -1, CLAP_EVENT_NOTE_OFF);
+        CHECK (near (pitch (a), root));
+        // Zero velocity still selects a CLAP note. Only the MIDI dialect treats it as a release.
+        send (a, [] (Events& e) { e.note (0, CLAP_EVENT_NOTE_ON, 48, 0.0); });
+        CHECK (near (pitch (a), root / 2.0));
+        key (48, -1, 0, CLAP_EVENT_NOTE_OFF);
+        CHECK (near (pitch (a), root));
+    }
     for (const char* mode : { "Chromatic", "Unquantized" })
         for (const auto& release : releases)
             for (bool under : { false, true }) // loaded while the key is held too
@@ -2810,7 +2846,7 @@ void testLoadDropsTransposition()
                 // Let go: the pitch stays, until a load. Loaded already, the drone is the patch's again.
                 send (a, release.send);
                 if (! release.silences)
-                    CHECK (near (pitch (a), under ? root : root / 4.0));
+                    CHECK (near (pitch (a), (under || isSp16) ? root : root / 4.0));
                 if (under) // (a silence holds the drone shut until a strike)
                     send (a, [&] (Events& e) { a.set (e, "Trigger", 1.0); });
                 else
@@ -2822,8 +2858,25 @@ void testLoadDropsTransposition()
                 send (a, [] (Events& e) { e.note (0, CLAP_EVENT_NOTE_ON, 48, 0.8); });
                 CHECK (near (pitch (a), root / 2.0));
                 send (a, [] (Events& e) { e.note (0, CLAP_EVENT_NOTE_OFF, 48, 0.0); });
-                CHECK (near (pitch (a), root / 2.0));
+                CHECK (near (pitch (a), isSp16 ? root : root / 2.0));
             }
+    if (isSp16)
+    {
+        // A pad from a higher bank must not leave its octave on the next trigger.
+        Instance a;
+        a.setup (vco);
+        a.setup ({ { "Run", 1.0 } });
+        send (a, [] (Events& e) { e.note (0, CLAP_EVENT_NOTE_ON, 52, 0.8); });
+        CHECK (near (pitch (a), root * 2.0));
+        send (a, [] (Events& e) { e.note (0, CLAP_EVENT_NOTE_OFF, 52, 0.0); });
+        CHECK (near (pitch (a), root));
+        send (a, [&] (Events& e) { a.set (e, "Drone", 0.0); a.set (e, "EG2 Decay", 0.9); });
+        send (a, [] (Events& e) { e.note (0, CLAP_EVENT_NOTE_ON, 52, 0.8); });
+        send (a, [] (Events& e) { e.note (0, CLAP_EVENT_NOTE_OFF, 52, 0.0); });
+        CHECK (near (pitch (a), root * 2.0));
+        send (a, [&] (Events& e) { a.set (e, "Trigger", 1.0); });
+        CHECK (near (pitch (a), root));
+    }
     // Loaded while not active, where no key is held, whatever was as it stopped.
     {
         Instance a;
@@ -2856,7 +2909,7 @@ void testLoadDropsTransposition()
             const melodee_screen_input_t push { MELODEE_SCREEN_PUSH, 1, 0 };
             CHECK (screen->input (a.plugin, &push) && screen->input (a.plugin, &push)); // the cell editor, then SEQ 1's bit 1
         }
-        CHECK (near (pitch (a), root / 4.0));
+        CHECK (near (pitch (a), isSp16 ? root : root / 4.0));
         CHECK (loadState (a, saved) && near (pitch (a), root));
     }
     // Every preset, loaded after such a note (hdslaveOS loads while the instrument is active; it is then started afresh
@@ -2935,7 +2988,7 @@ void testLoadUnderHeldNote()
                 a.render (20000, 128, l, r, next.plays ? from0 : stopped, [&] (uint64_t at, uint32_t, Events& e) { if (at == 0) next.send (a, e); });
                 const double hz = frequency (l, 2000, 6000);
                 if (debug()) std::printf ("debug %s after a note %s (%s): %.2f Hz\n", next.name, loaded ? "loaded under" : "held", rings ? "ringing" : "over", hz);
-                CHECK (near (hz, loaded || std::string (next.name) == "a new note" ? root : root / 4.0));
+                CHECK (near (hz, isSp16 || loaded || std::string (next.name) == "a new note" ? root : root / 4.0));
             }
             CHECK (rung[0] == rung[1]);
         }
@@ -4334,6 +4387,7 @@ int main (int argc, char** argv)
         return 1;
     }
     factory = static_cast<const clap_plugin_factory*> (entry->get_factory (CLAP_PLUGIN_FACTORY_ID));
+    { Instance a; isSp16 = a.plugin->get_extension (a.plugin, "org.sixteen.screen/2") != nullptr; }
     testDescription();
     testParameters();
     testState();
