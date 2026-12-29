@@ -601,6 +601,15 @@ public:
         cellOf (s, place % ringLength (s), lane, bit);
         return lane * 8 + bit;
     }
+#ifdef PSYCHIC_SP16
+    // A play position cannot tell the screen what the voice holds after a rest, pad or rewrite.
+    float screenHeld (int s) const { return lanes[s].held; }
+    float screenShift (int s) const
+    {
+        return laneShift[s] + (scaleMask[int (knob[ParamId::quantize])] ? transpose * (1.0f / 12.0f) : 0.0f);
+    }
+    float screenMeter (int s) const { return s == 0 ? eg1.value : open() ? 1.0f : eg2.value; }
+#endif
     int64_t screenHitFrame (int s) const
     {
         return running() && lanes[s].hit ? clocks[s == 1 && ownClock2() ? 1 : 0].at : -1;

@@ -1,5 +1,6 @@
 // The SP-16 pattern editor and six-encoder banks. Only the masthead and eye are shared with the MPC page.
 #include "screen_sp16.h"
+#include "engine.h"
 #include "ui/masthead.h"
 #include "ui/orbit.h"
 #include "ui/sp16_canvas.h"
@@ -179,13 +180,32 @@ bool ScreenSp16::cellChanged (int cell) const
     return haveMemory && (bit (float (int (live[bits]) ^ int (saved (bits))), cell % 8) || live[cv] != saved (cv));
 }
 
+// EDIT shows the repeating gate pattern, including holds across a loop boundary.
+// The raw value on an off step remains editable. No line implies no gate in the ring.
+int ScreenSp16::loopSource (int cell) const
+{
+    int lane = cell / 8, k = cell % 8;
+    if (k >= int (plotted (lengthId (lane)))) return -1;
+    do
+    {
+        if (bit (plotted (bitsId (lane)), k)) return lane * 8 + k;
+        if (--k < 0)
+        {
+            if (plotted (chain) >= .5f) lane = 1 - lane;
+            k = int (plotted (lengthId (lane))) - 1;
+        }
+    }
+    while (lane * 8 + k != cell);
+    return -1;
+}
+
 // Input -------------------------------------------------------------------------------------------------------------
 
 void ScreenSp16::open (int w, int h)
 {
     canvasW = w;
     canvasH = h;
-    painted = drawMode = cancelled = false;
+    painted = flow = drawMode = cancelled = false;
     drag = Drag::none;
     gesture = false;
     slot = bitIndex = -1;
@@ -391,6 +411,29 @@ bool ScreenSp16::touchBank (int x, int y)
     return false;
 }
 
+bool ScreenSp16::touchFlow (int x, int y)
+{
+    if (x < 8 || x >= L::width - 8 || y < L::flowY || y >= L::flowBottom)
+        return false;
+    const int lane = (y - L::flowY) / L::flowPitch;
+    if (y >= L::flowAudio)
+    {
+        tab = voice;
+        const bool filterEnd = y >= (L::flowAudio + L::flowBottom) / 2;
+        bank[voice] = x < L::flowFxX ? 1 : x < L::flowBlendX ? (filterEnd ? 3 : 2) : 4;
+    }
+    else if (x >= L::flowEgX)
+        tab = voice, bank[voice] = 4;
+    else if (lane > 1 || (y - L::flowY) % L::flowPitch >= L::flowH)
+        return false;
+    else if (x < L::flowPitchX)
+        tab = sequencer, bank[sequencer] = 1 + lane;
+    else
+        tab = voice, bank[voice] = x < L::flowShapeX ? 0 : 2 + lane;
+    flow = drawMode = false;
+    return true;
+}
+
 bool ScreenSp16::touch (int phase, int x, int y, Sp16Edits& out)
 {
     if (phase == SIXTEEN_TOUCH_DOWN)
@@ -403,8 +446,15 @@ bool ScreenSp16::touch (int phase, int x, int y, Sp16Edits& out)
                 standalone (run, current (run) < 0.5f ? 1.0f : 0.0f, out);
                 return true;
             }
+            if (x >= L::flowX && x < L::clockX)
+            {
+                flow = ! flow;
+                drawMode = false;
+                return true;
+            }
             if (x >= L::clockX && x < L::runX)
             {
+                flow = false;
                 tab = sequencer;
                 bank[tab] = 0;
                 drawMode = false;
@@ -413,12 +463,14 @@ bool ScreenSp16::touch (int phase, int x, int y, Sp16Edits& out)
             for (int t = 0; t < L::tabCount; ++t)
                 if (x >= L::tabX + t * L::tabPitch && x < L::tabX + t * L::tabPitch + L::tabW)
                 {
+                    flow = false;
                     tab = t;
                     drawMode = false;
                     return true;
                 }
             return false;
         }
+        if (flow) return touchFlow (x, y);
         return tab == pattern ? touchPattern (x, y, out) : touchBank (x, y);
     }
     if (drag == Drag::none || (phase != SIXTEEN_TOUCH_MOVE && phase != SIXTEEN_TOUCH_UP))
@@ -449,6 +501,11 @@ bool ScreenSp16::turn (int delta, Sp16Edits& out)
     finish (out);
     if (delta == 0)
         return false;
+    if (flow)
+    {
+        flow = false;
+        return true;
+    }
     if (tab == pattern)
     {
         selection = wrap (selection, delta, 16);
@@ -464,6 +521,11 @@ bool ScreenSp16::turn (int delta, Sp16Edits& out)
 bool ScreenSp16::push (Sp16Edits& out)
 {
     finish (out);
+    if (flow)
+    {
+        flow = false;
+        return true;
+    }
     if (tab == pattern)
     {
         const uint32_t id = bitsId (selection / 8);
@@ -493,6 +555,11 @@ int ScreenSp16::flashAt (int s, uint32_t now, uint32_t serial) const
 
 int ScreenSp16::buttonAt (uint32_t now) const { return pressPending || (pressed >= 0 && now - pressedAt < 180) ? 1 : 0; }
 
+int ScreenSp16::meter (int s) const
+{
+    return std::clamp (int (feed.envelope[s].load (std::memory_order_relaxed) * 100 + 0.5f), 0, 100);
+}
+
 bool ScreenSp16::animationDue() const
 {
     if (! painted)
@@ -506,6 +573,8 @@ bool ScreenSp16::animationDue() const
     }
     if (frame != ringFrame)
         return true;
+    if (flow)
+        return meter (0) != meters[0] || meter (1) != meters[1];
     if (tab == pattern)
     {
         for (int s = 0; s < 2; ++s)
@@ -537,6 +606,9 @@ uint32_t ScreenSp16::render (uint32_t* pixels, int w, int h, int stride, uint32_
     heads = feed.heads.load (std::memory_order_acquire);
     for (int s = 0; s < 2; ++s)
     {
+        heldCv[s] = feed.held[s].load (std::memory_order_relaxed);
+        shift[s] = feed.shift[s].load (std::memory_order_relaxed);
+        meters[s] = meter (s);
         const uint32_t serial = feed.hits[s].load (std::memory_order_acquire);
         flash[s] = flashAt (s, now, serial);
         if (serial != hits[s])
@@ -561,13 +633,14 @@ uint32_t ScreenSp16::render (uint32_t* pixels, int w, int h, int stride, uint32_
     shownNow = now;
     shownSteady = wallMs();
 
+    const int view = flow ? L::tabCount : tab;
     const bool full = force || ! painted || w != canvasW || h != canvasH;
     for (int r = 0; r < regionMax; ++r)
-        if (full || (tab != shownTab && r > eye))
+        if (full || (view != shownTab && r > eye))
             shown[r].valid = false;
     canvasW = w;
     canvasH = h;
-    shownTab = tab;
+    shownTab = view;
     painted = true;
 
     sixteen_screen_rect_t list[regionMax];
@@ -587,7 +660,7 @@ uint32_t ScreenSp16::render (uint32_t* pixels, int w, int h, int stride, uint32_
 
     const uint64_t eyeSignature = (Hash() << ringFrame).h;
     Hash top;
-    top << tab << live[clockDiv] << live[chain] << live[run] << live[quantize];
+    top << view << live[clockDiv] << live[chain] << live[run] << live[quantize];
     if (paint (header, headerArea, top.h, [&] (const Canvas& c) { paintHeader (c); }))
         shown[eye] = { eyeSignature, true };
     paint (eye, eyeArea, eyeSignature, [&] (const Canvas& c) {
@@ -596,13 +669,34 @@ uint32_t ScreenSp16::render (uint32_t* pixels, int w, int h, int stride, uint32_
             orbitFrame (c, ringFrame);
     });
 
-    if (tab == pattern)
+    if (flow)
+    {
+        for (int s = 0; s < 2; ++s)
+        {
+            Hash row;
+            row << head (s, false) << heldCv[s] << shift[s] << live[quantize] << live[s ? cvRange2 : cvRange1]
+                << live[s ? modSeq2Amt : vcoSeq1Amt] << live[s ? vcfSeq2Amt : vcwSeq1Amt]
+                << live[bits1] << live[bits2] << live[length1] << live[length2];
+            const Clip area { 0, s ? L::flowY + L::flowPitch : L::headerH, L::flowEgX,
+                              s ? L::flowAudio : L::flowY + L::flowPitch };
+            paint (2 + s, area, row.h, [&] (const Canvas& c) { paintFlowLane (c, s); });
+        }
+        paint (4, { L::flowEgX, L::headerH, width, L::flowAudio },
+               (Hash() << meters << live[egTrigMix] << live[drone]).h, [&] (const Canvas& c) { paintFlowEg (c); });
+        Hash path;
+        path << live[order] << live[blend] << live[volume] << live[fmAmt] << live[vcoLevel] << live[modLevel]
+             << live[ringLevel] << live[noiseLevel] << live[run] << live[chain] << live[drone];
+        paint (5, { 0, L::flowAudio, width, height }, path.h, [&] (const Canvas& c) { paintFlowAudio (c); });
+    }
+    else if (tab == pattern)
     {
         const bool compare = comparing();
         paint (lanes, laneArea, (Hash() << compare << plotted (length1) << plotted (length2)).h,
                [&] (const Canvas& c) { paintLanes (c); });
         Hash cell;
         cell << selection << live[bitsId (selection / 8)] << live[cvId (selection)] << haveMemory << memory << compare << drawMode;
+        cell << live[lengthId (selection / 8)] << live[selection < 8 ? cvRange1 : cvRange2] << live[quantize];
+        if (! haveMemory) cell << heldCv;
         for (int i = 0; i < 16; ++i)
             cell << cellChanged (i);
         paint (readout, readArea, cell.h, [&] (const Canvas& c) { paintReadout (c); });
@@ -610,15 +704,28 @@ uint32_t ScreenSp16::render (uint32_t* pixels, int w, int h, int stride, uint32_
         for (int k = 0; k < 8; ++k)
         {
             Hash column;
-            column << compare;
+            column << compare << drawMode;
             for (int lane = 0; lane < 2; ++lane)
             {
                 const int at = lane * 8 + k;
                 column << bit (plotted (bitsId (lane)), k) << (k < int (plotted (lengthId (lane)))) << cellChanged (at)
                        << (selection == at) << (selection == at && (drag == Drag::cell || drag == Drag::draw));
-                // Each tile owns both half-curves, including the join to its neighbours.
-                for (int j = std::max (0, k - 1); j <= std::min (7, k + 1); ++j)
-                    column << plotted (cvId (lane * 8 + j));
+                column << plotted (cvId (at));
+                if (drawMode && ! compare)
+                {
+                    if (k) column << plotted (cvId (at - 1));
+                    if (k < 7) column << plotted (cvId (at + 1));
+                }
+                else
+                {
+                    // A gate edit can change the whole run of rests after it.
+                    for (int j = k ? at - 1 : at; j <= at; ++j)
+                    {
+                        const int source = loopSource (j);
+                        column << source;
+                        if (source >= 0) column << plotted (cvId (source));
+                    }
+                }
                 if (! compare)
                     for (int s = 0; s < 2; ++s)
                         column << (head (s, false) == at ? flash[s] + 1 : 0) << (head (s, true) == at);
@@ -638,6 +745,12 @@ uint32_t ScreenSp16::render (uint32_t* pixels, int w, int h, int stride, uint32_
             Hash strip;
             strip << page() << id << live[id] << (drag != Drag::none && slot == s);
             const int lane = sourceLane (id);
+            if (id >= cv1First && id <= cv2Last)
+                strip << live[quantize] << live[lane ? cvRange2 : cvRange1];
+            if (id == writeHead1 || id == writeHead2) strip << head (lane, true);
+            if (id == clock2 && ! live[clock2]) strip << live[clockDiv];
+            if (id == eg2Decay) strip << live[drone];
+            if (id == noiseTone) strip << live[noiseLevel];
             if (lane >= 0)
             {
                 strip << live[bitsId (lane)] << live[lengthId (lane)];
@@ -705,24 +818,19 @@ void trace (const Canvas& c, int x, int top, int bottom, int dx, int pitch, floa
     c.blend (x, row + 2, colour, f);
 }
 
-void tabIcon (const Canvas& c, int x, int y, int t, Ink colour)
+// The same scale search as the voice. This is an interval before depth, keyboard and pad transposition.
+float interval (float cv, float range, float scale)
 {
-    if (t == pattern)
-        for (int i = 0; i < 4; ++i)
-            c.box (x + i * 4, y + (i % 2) * 5, 3, 8, colour);
-    else if (t == voice)
-    {
-        constexpr int heights[] = { 3, 9, 15, 7, 11, 5 };
-        for (int i = 0; i < 6; ++i)
-            c.box (x + 3 * i, y + 6 - heights[i] / 2, 2, heights[i], colour);
-    }
-    else
-        for (int i = 0; i < 3; ++i)
-        {
-            c.box (x, y + 5 * i + 1, 16, 1, colour);
-            c.box (x + (i == 1 ? 9 : 3), y + 5 * i, 4, 3, colour);
-        }
+    return quantizeSemitones (cv * range * seqOctaves * 12.0f, int (scale));
 }
+
+void arrow (const Canvas& c, int left, int x, int y, Ink ink)
+{
+    c.box (left, y - 1, x - left, 2, ink);
+    for (int j = 0; j < 5; ++j)
+        c.box (x - j, y - 1 - j, 1, 2 + j * 2, ink);
+}
+
 } // namespace
 
 void ScreenSp16::paintHeader (const Canvas& c) const
@@ -731,14 +839,13 @@ void ScreenSp16::paintHeader (const Canvas& c) const
     drawMasthead (c);
     if (ringFrame)
         orbitFrame (c, ringFrame);
-    for (int t = 0; t < L::tabCount; ++t)
+    for (int t = 0; t <= L::tabCount; ++t)
     {
         const int x = L::tabX + t * L::tabPitch;
-        const bool active = t == tab;
-        key (c, x, L::tabY, L::tabW, L::tabH, active ? lavender : panel, active ? lavender : rule);
-        const int start = x + (L::tabW - Canvas::measure (tabNames[t], control) - 25) / 2;
-        tabIcon (c, start, 16, t, active ? ground : lavender);
-        c.text (start + 25, 17, tabNames[t], active ? ground : light, control);
+        const bool map = t == L::tabCount, active = map ? flow : ! flow && t == tab;
+        const Ink tint = map ? gold : lavender;
+        key (c, x, L::tabY, L::tabW, L::tabH, active ? tint : panel, active ? tint : map ? mix (panel, gold, 130) : rule);
+        c.center (x, 17, L::tabW, map ? (flow ? "BACK" : "FLOW") : tabNames[t], active ? ground : map ? gold : light, control);
     }
     char text[48];
     std::snprintf (text, sizeof (text), "%s%s", live[chain] >= 0.5f ? "CHAIN  " : "", clockDivChoices[int (live[clockDiv])]);
@@ -752,6 +859,130 @@ void ScreenSp16::paintHeader (const Canvas& c) const
     else
         c.box (L::runX + 11, 18, 10, 10, pink);
     c.text (L::runX + 30, 17, running ? "RUN" : "STOP", running ? ground : light, control);
+}
+
+// The playhead and the voltage it left behind are independent. Even a rewrite at the
+// current position must not replace the held voltage until that step plays again.
+void ScreenSp16::paintFlowLane (const Canvas& c, int s) const
+{
+    clear (c);
+    const int y = L::flowY + L::flowPitch * s, at = head (s, false);
+    const Ink ink = laneInk[s];
+    key (c, 8, y, 190, L::flowH, mix (well, ink, 22), mix (panel, ink, 109));
+    c.text (19, y + 10, s ? "B" : "A", ink, large);
+    const int lane = at < 16 ? at / 8 : s;
+    for (int j = 0; j < 8; ++j)
+    {
+        const int x = 44 + j * 18;
+        const bool on = bit (live[bitsId (lane)], j), here = at == lane * 8 + j;
+        const Ink fill = j >= int (live[lengthId (lane)]) ? panel : on ? laneInk[lane] : rule;
+        c.rounded (x, y + 12, 14, 12, 2, fill);
+        if (here) c.frame (x - 2, y + 10, 18, 16, light, 2);
+    }
+    char text[40];
+    if (at < 16)
+        std::snprintf (text, sizeof (text), "%c%02d", lane ? 'B' : 'A', at % 8 + 1);
+    else
+        std::snprintf (text, sizeof (text), "---");
+    c.text (19, y + 37, text, muted, control);
+    c.text (66, y + 38, "HELD", ink);
+    std::snprintf (text, sizeof (text), "%+.2f V", heldCv[s] * 5);
+    c.right (186, y + 36, text, light, control);
+    arrow (c, 200, L::flowPitchX - 4, y + 30, ink);
+
+    // Both destinations take the same ranged and quantized CV. Show only the
+    // contribution of this lane, not the oscillator's base pitch or envelope.
+    const float st = interval (heldCv[s], live[s ? cvRange2 : cvRange1], live[quantize]) + 12 * shift[s];
+    auto route = [&] (int x, int w, const char* name, float amount, float offset, const char* unit) {
+        const bool on = amount > 0;
+        key (c, x, y, w, L::flowH, panel, rule);
+        c.text (x + 11, y + 10, name, on ? ink : muted, control);
+        if (on)
+        {
+            std::snprintf (text, sizeof (text), "%+.1f %s", std::fabs (offset) < 0.05f ? 0.0f : offset, unit);
+            c.text (x + 11, y + 29, text, light, large);
+        }
+        else
+            c.text (x + 11, y + 31, "Depth off", dim, control);
+        c.box (x + 11, y + 51, w - 22, 3, rule);
+        c.box (x + 11, y + 51, int ((w - 22) * amount + .5f), 3, ink);
+    };
+    const float pitch = seqAmtScale (live[s ? modSeq2Amt : vcoSeq1Amt]), shape = live[s ? vcfSeq2Amt : vcwSeq1Amt];
+    route (L::flowPitchX, 166, s ? "MOD PITCH" : "SINE PITCH", pitch, st * pitch, "st");
+    route (L::flowShapeX, 158, s ? "CUTOFF" : "FOLD", shape, st * shape * (s ? 1 : 100 / (12 * seqOctaves)), s ? "st" : "%");
+}
+
+void ScreenSp16::paintFlowEg (const Canvas& c) const
+{
+    clear (c);
+    constexpr int x = L::flowEgX, y = L::flowY, w = width - 8 - x;
+    key (c, x, y, w, L::flowPitch + L::flowH, panel, rule);
+    const int b = int (std::lround (live[egTrigMix] * 100));
+    char text[24];
+    std::snprintf (text, sizeof (text), "A %d%%", 100 - b);
+    c.text (x + 12, y + 12, text, mint, control);
+    c.center (x, y + 13, w, "GATE MIX", muted);
+    std::snprintf (text, sizeof (text), "B %d%%", b);
+    c.right (x + w - 12, y + 12, text, apricot, control);
+    const int split = (w - 24) * (100 - b) / 100;
+    c.box (x + 12, y + 31, split, 5, mint);
+    c.box (x + 12 + split, y + 31, w - 24 - split, 5, apricot);
+    for (int i = 0; i < 2; ++i)
+    {
+        const int row = y + 50 + 39 * i;
+        const bool bypass = i && live[drone] >= .5f;
+        const Ink ink = bypass ? gold : i ? pink : lavender;
+        c.text (x + 12, row, bypass ? "DRONE" : i ? "EG2" : "EG1", ink, control);
+        c.right (x + w - 12, row, bypass ? "Sustained" : i ? "Loudness" : "Pitch & tone", light, control);
+        c.box (x + 12, row + 18, w - 24, 6, well);
+        c.box (x + 12, row + 18, (w - 24) * meters[i] / 100, 6, ink);
+    }
+}
+
+void ScreenSp16::paintFlowAudio (const Canvas& c) const
+{
+    clear (c);
+    constexpr int y = L::flowAudio, h = L::flowBottom - y;
+    const bool silent = live[vcoLevel] == 0 && live[modLevel] == 0 && live[ringLevel] == 0 && live[noiseLevel] == 0;
+    char text[40];
+    auto block = [&] (int x, int w, const char* title, const char* detail, Ink ink) {
+        key (c, x, y, w, h, panel, rule);
+        c.center (x, y + 14, w, title, ink, control);
+        c.center (x, y + 39, w, detail, light, control);
+    };
+    std::snprintf (text, sizeof (text), "FM %.0f%%", live[fmAmt] * 100);
+    block (8, 128, "MIXER", silent ? "All muted" : text, silent ? pink : lavender);
+    // Each path ends at its own tap. In series the first tap remains available at Blend.
+    const int mode = int (live[order]), b = int (std::lround (100 * live[blend]));
+    c.box (136, y + 33, 16, 2, lavender);
+    c.box (150, y + 16, 2, 36, lavender);
+    c.box (475, y + 16, 2, 36, lavender);
+    arrow (c, 476, L::flowBlendX - 3, y + 34, lavender);
+    for (int i = 0; i < 2; ++i)
+    {
+        const int row = y + i * 36, share = i ? b : 100 - b;
+        const Ink ink = share ? lavender : dim;
+        arrow (c, 150, L::flowFxX - 3, row + 16, lavender);
+        key (c, L::flowFxX, row, 291, 32, share ? panel : well, rule);
+        const char* path = i ? (mode == 1 ? "Fold > Filter" : "Filter") : (mode == 2 ? "Filter > Fold" : "Fold");
+        c.text (L::flowFxX + 12, row + 10, path, share ? light : dim, control);
+        std::snprintf (text, sizeof (text), "%d%%", share);
+        c.right (448, row + 10, text, ink, control);
+        c.box (335, row + 13, 60, 6, rule);
+        c.box (335, row + 13, share * 60 / 100, 6, ink);
+        c.box (460, row + 15, 16, 2, ink);
+    }
+    block (L::flowBlendX, 114, "BLEND", mode ? "Series" : "Parallel", lavender);
+    arrow (c, 606, L::flowOutX - 4, y + 34, lavender);
+    std::snprintf (text, sizeof (text), "%.0f%%", live[volume] * 100);
+    block (L::flowOutX, 138, "VOLUME", live[volume] == 0 ? "Muted" : text, live[volume] ? pink : dim);
+    const char* tip = silent ? "Raise a source in MIX to hear the voice." :
+                      live[volume] == 0 ? "Raise Volume in EG/OUT to hear the voice." :
+                      live[run] < .5f ? "RUN is off. Pads play notes and the heads stay still." :
+                      live[chain] >= .5f ? "Both heads read one loop of A followed by B." :
+                      "A lit step sets the voltage. A dark step holds it.";
+    c.text (9, 264, tip, muted, control);
+    c.right (770, 264, "Tap a block to edit", gold, control);
 }
 
 void ScreenSp16::paintLanes (const Canvas& c) const
@@ -784,7 +1015,11 @@ void ScreenSp16::paintReadout (const Canvas& c) const
     c.text (x + 10, y + 10, text, accent, control);
     c.right (right - 16, y + 11, compare ? (on ? "SAVED ON" : "SAVED OFF") : (on ? "GATE ON" : "GATE OFF"), on ? light : muted);
     std::snprintf (text, sizeof (text), "%+.2f V", 5.0f * plotted (cv));
-    c.text (x + 10, y + 35, text, light, large);
+    c.text (x + 10, y + 26, text, light, large);
+    const bool inLoop = selection % 8 < int (plotted (lengthId (selection / 8)));
+    const float st = interval (plotted (cv), live[selection < 8 ? cvRange1 : cvRange2], plotted (quantize));
+    std::snprintf (text, sizeof (text), "%+.1f semitones", st);
+    c.text (x + 10, y + 48, ! inLoop ? "Outside loop" : on ? text : "Holds previous", accent);
     const int v = int (std::lround (plotted (cv) * 17));
     c.box (right - 4, y + 13, 2, 37, rule);
     c.box (right - 7, y + 30 - std::max (0, v), 8, 3 + std::abs (v), accent);
@@ -806,8 +1041,13 @@ void ScreenSp16::paintReadout (const Canvas& c) const
     }
     else
     {
-        c.center (x, sy + 18, w, "NO SNAPSHOT", muted);
-        c.center (x, sy + 43, w, "Tap SAVE", pink, control);
+        c.center (x, sy + 9, w, "HELD VOLTAGE", muted);
+        for (int s = 0; s < 2; ++s)
+        {
+            c.text (x + 12, sy + 28 + 21 * s, s ? "B" : "A", laneInk[s], control);
+            std::snprintf (text, sizeof (text), "%+.2f V", 5 * heldCv[s]);
+            c.right (right, sy + 28 + 21 * s, text, light, control);
+        }
     }
     key (c, x, L::modeY, w, L::modeH, panel, rule);
     c.rounded (x + 3 + (drawMode ? w / 2 : 0), L::modeY + 3, w / 2 - 6, L::modeH - 6, 4, drawMode ? gold : lavender);
@@ -836,13 +1076,34 @@ void ScreenSp16::paintColumn (const Canvas& c, int k) const
             for (int j : { -L::excursion, -L::excursion / 2, L::excursion / 2, L::excursion })
                 c.dot (x + i, y + L::zeroY + j, mix (background, muted, 95));
 
-        auto level = [&] (int step) {
-            return float (y + L::zeroY) - plotted (cvId (lane * 8 + std::clamp (step, 0, 7))) * L::excursion;
+        auto level = [&] (int cell) {
+            return float (y + L::zeroY) - plotted (cvId (cell)) * L::excursion;
         };
-        const float prev = level (k - 1), value = level (k), next = level (k + 1);
-        for (int i = 0; i < w; ++i)
-            trace (c, x + i, y, gate - 2, (i + half) % w, w, i < half ? prev : value, i < half ? value : next, accent);
+        const float value = level (at);
         const int cx = x + half, cy = int (std::lround (value));
+        if (drawMode && ! comparing())
+        {
+            const float prev = k ? level (at - 1) : value, next = k < 7 ? level (at + 1) : value;
+            for (int i = 0; i < w; ++i)
+                trace (c, x + i, y, gate - 2, (i + half) % w, w, i < half ? prev : value, i < half ? value : next, accent);
+        }
+        else if (const int source = loopSource (at); source >= 0)
+        {
+            const float step = level (source);
+            const int row = int (std::lround (step));
+            if (on && k)
+            {
+                // This gate guarantees a source somewhere in the previous cell's ring.
+                const int old = int (std::lround (level (loopSource (at - 1))));
+                c.box (x, std::min (old, row), 2, std::abs (row - old) + 1, accent);
+            }
+            const Ink line = on ? accent : mix (background, accent, 145);
+            for (int i = 0; i < w; ++i)
+                trace (c, x + i, y, gate - 2, 0, w, step, step, line);
+            if (! on)
+                for (int j = std::min (cy, row) + 3; j < std::max (cy, row); j += 4)
+                    c.box (cx - 1, j, 2, 1, dim);
+        }
         dot (c, cx, cy, selected ? 8 : 6, ground);
         dot (c, cx, cy, selected ? 6 : 4, selected ? light : accent);
         if (! on || selected)
@@ -901,7 +1162,9 @@ void ScreenSp16::paintChips (const Canvas& c) const
         const bool on = i == bank[tab];
         const Ink colour = tab == voice || ! i ? lavender : laneInk[i == 2 || i >= 5];
         c.rounded (x, L::chipY, w, L::chipH, 4, on ? mix (panel, colour, 52) : panel);
-        c.center (x, L::chipY + (L::chipH - capControl) / 2, w, pages[firstPage[tab] + i].name, on ? light : muted, control);
+        constexpr const char* voiceNames[] = { "OSCILLATORS", "MIXER / FM", "FOLD (VCW)", "FILTER (VCF)", "EG / OUTPUT" };
+        const char* title = tab == voice ? voiceNames[i] : pages[firstPage[tab] + i].name;
+        c.center (x, L::chipY + (L::chipH - capControl) / 2, w, title, on ? light : muted, control);
         if (on)
             c.box (x + 5, L::chipY + L::chipH - 3, w - 10, 3, colour);
     }
@@ -920,6 +1183,87 @@ int sourceLane (uint32_t id)
         id == bits2 || (id >= cv2First && id < cv2First + 8))
         return 1;
     return -1;
+}
+
+// The host owns names and numerical values. Explain each source or destination
+// here, with the current consequence below it. No extra parameter or saved state.
+struct Cue
+{
+    const char* title;
+    const char* effect;
+};
+
+Cue cue (uint32_t id, float v, char (&detail)[48])
+{
+    const char* bend = v == 0 ? "No bend" : v > 0 ? "Starts high" : "Starts low";
+    const char* depth = v == 0 ? "Disconnected" : v >= qtzFrom ? "Full intervals" : "Smaller steps";
+    const char* source = v == 0 ? "Muted" : 3 * v * v > 1 ? "Above unity" : "To mixer";
+    switch (id)
+    {
+        case vcoFreq: return { "Main sine", "Base pitch" };
+        case modFreq: return { "Triangle", "Mod pitch" };
+        case vcoEg1Amt: return { "EG1 > sine", bend };
+        case modEg1Amt: return { "EG1 > mod", bend };
+        case vcoSeq1Amt: return { "A > sine", depth };
+        case modSeq2Amt: return { "B > mod", depth };
+        case fmAmt: return { "Mod > sine", v == 0 ? "FM off" : "Bends pitch" };
+        case vcoLevel: return { "Main sine", source };
+        case modLevel: return { "Triangle", v == 0 ? "Direct off" : source };
+        case ringLevel: return { "Sine x mod", v == 0 ? "Muted" : "Metallic tone" };
+        case noiseLevel: return { "Noise", source };
+        case noiseTone: return { "Noise color", v < .5f ? "Darker" : v > .5f ? "Brighter" : "White noise" };
+        case fold: return { "Harmonics", "Up adds folds" };
+        case bias: return { "Asymmetry", v == 0 ? "Centered" : v < 0 ? "Shift down" : "Shift up" };
+        case vcwEg1Amt: return { "EG1 > fold", v == 0 ? "No sweep" : v > 0 ? "Starts folded" : "Starts softer" };
+        case vcwSeq1Amt: return { "A > fold", v == 0 ? "Disconnected" : "Tone per step" };
+        case modFold: return { "Mod > fold", v == 0 ? "Disconnected" : v < 0 ? "Inverted" : "Follows mod" };
+        case order: return { "Audio path", v == 0 ? "Parallel" : v == 1 ? "Fold > filter" : "Filter > fold" };
+        case cutoff: return { "Filter edge", "Up raises Hz" };
+        case resonance: return { "Emphasis", "At cutoff" };
+        case filterMode: return { "Pass band", v == 0 ? "Low pass" : v == 1 ? "Band pass" : "Low + band" };
+        case vcfEg1Amt: return { "EG1 > filter", v == 0 ? "No sweep" : v > 0 ? "Starts high" : "Starts low" };
+        case vcfSeq2Amt: return { "B > filter", v == 0 ? "Disconnected" : "Cutoff per step" };
+        case modCutoff: return { "Mod > filter", v == 0 ? "Disconnected" : v < 0 ? "Inverted" : "Follows mod" };
+        case eg1Decay: return { "Motion", "Pitch & tone" };
+        case eg2Decay: return { "Loudness", "Note tail" };
+        case egTrigMix:
+        {
+            const int b = int (std::lround (v * 100));
+            std::snprintf (detail, sizeof (detail), "A %d%%  B %d%%", 100 - b, b);
+            return { "Gate hits", detail };
+        }
+        case drone: return { "Sustain", v ? "Always open" : "EG2 shapes it" };
+        case blend: return { "Output mix", v < .5f ? "More fold" : v > .5f ? "More filter" : "Equal mix" };
+        case volume: return { "Output", v ? "Final level" : "Muted" };
+        case clockDiv: return { "A speed", "Host synced" };
+        case clock2: return { "B speed", v ? "Own division" : "Follows A" };
+        case swing: return { "Timing", v == .5f ? "Straight" : "Late offbeats" };
+        case run: return { "Pads play", v ? "Steps" : "Notes" };
+        case chain: return { "Loop mode", v ? "A then B" : "Two loops" };
+        case quantize: return { "Both lanes", v ? "Snap to scale" : "Free pitch" };
+        case corrupt1: case corrupt2:
+            return { "Randomize", v == 0 ? "No changes" : v <= .5f ? "Voltage only" : "Volts + gates" };
+        case cvRange1: case cvRange2:
+            std::snprintf (detail, sizeof (detail), "+/- %.1f st", 12 * seqOctaves * v);
+            return { "Step span", detail };
+        case length1: case length2:
+            std::snprintf (detail, sizeof (detail), v == 1 ? "Step 1 only" : "Steps 1 to %d", int (v));
+            return { "In loop", detail };
+        default: return { "", "" }; // Gate grids and individual CVs have their own readout.
+    }
+}
+
+Ink stripInk (uint32_t id, int lane)
+{
+    if (lane >= 0) return laneInk[lane];
+    switch (id)
+    {
+        case clockDiv: case corrupt1: case vcoFreq: case vcoLevel: return mint;
+        case clock2: case corrupt2: case modFreq: case modLevel: case modFold: case modCutoff: case fmAmt: return apricot;
+        case eg2Decay: case drone: case volume: return pink;
+        case noiseTone: case noiseLevel: case ringLevel: return gold;
+        default: return lavender;
+    }
 }
 
 void sketch (const Canvas& c, int x, int y, uint32_t id, float value, Ink ink)
@@ -961,17 +1305,26 @@ void sketch (const Canvas& c, int x, int y, uint32_t id, float value, Ink ink)
                 level = active && i % period < pulse ? .72f : -.72f;
                 break;
             }
-            case quantize: case order:
+            case quantize:
                 level = (float (int (t * (3 + value * 9))) / (3 + value * 9)) * 1.8f - .85f;
                 break;
-            case vcoFreq: case modFreq:
-                level = .88f * std::sin (6.283185f * (1 + 3.5f * value) * t);
+            case vcoFreq: case vcoLevel:
+                level = .88f * (id == vcoLevel ? value : 1) * std::sin (6.283185f * (id == vcoLevel ? 2 : 1 + 3.5f * value) * t);
                 break;
-            case blend: case egTrigMix: case bias:
+            case modFreq: case modLevel:
+            {
+                const float phase = t * (id == modLevel ? 2 : 1 + 3.5f * value);
+                level = .88f * (id == modLevel ? value : 1) * (4 * std::fabs (phase - std::round (phase)) - 1);
+                break;
+            }
+            case bias:
                 level = .45f * std::sin (12.56637f * t) + .5f * amount;
                 break;
-            case fold: case fmAmt: case modCutoff: case modFold:
-                level = .88f * std::sin (12.56637f * t + (id == fold || id == fmAmt ? value : amount) * 3 * std::sin (18.84956f * t));
+            case modCutoff: case modFold:
+                level = amount * (4 * std::fabs (t * 2 - std::round (t * 2)) - 1);
+                break;
+            case fold: case fmAmt:
+                level = .88f * std::sin (12.56637f * t + value * 3 * std::sin (18.84956f * t));
                 break;
             default:
                 level = .9f * value * std::sin (12.56637f * t);
@@ -1023,13 +1376,40 @@ void ScreenSp16::paintSlot (const Canvas& c, int s) const
     const uint32_t id = pages[page()].ids[s];
     const Param& p = parameter (id);
     const bool held = drag != Drag::none && slot == s;
-    const Ink accent = page() < 6 ? (s < 3 ? mint : apricot) : laneInk[page() == 7 || page() >= 10];
+    const int lane = sourceLane (id);
+    const Ink accent = stripInk (id, lane);
     key (c, x, y, w, L::slotH, held ? mix (well, accent, 24) : panel, held ? accent : rule);
     const float v = live[id], norm = (v - p.min) / (p.max - p.min);
-    const int lane = sourceLane (id), mid = y + 25;
-    c.rounded (x + 4, y + 4, w - 8, 43, 4, well);
+    const int mid = y + 23;
+    c.rounded (x + 4, y + 4, w - 8, 39, 4, well);
     c.box (cx - 40, mid, 80, 1, rule);
-    if (lane < 0)
+    if (id == egTrigMix || id == blend)
+    {
+        const int a = int (std::lround (80 * (1 - v)));
+        const Ink left = id == egTrigMix ? mint : lavender, right = id == egTrigMix ? apricot : pink;
+        c.box (cx - 40, mid - 4, a, 9, left);
+        c.box (cx - 40 + a, mid - 4, 80 - a, 9, right);
+        c.box (cx - 41 + a, mid - 9, 2, 19, light);
+    }
+    else if (id == order)
+    {
+        // Sketch the two Blend taps in the same order as FLOW.
+        for (int tap = 0; tap < 2; ++tap)
+        {
+            const int row = mid + (tap ? 8 : -8);
+            if (v == (tap ? 1 : 2))
+                c.rounded (cx - 40, row - 5, 19, 10, 3, tap ? lavender : pink);
+            arrow (c, cx - 20, cx - 2, row, muted);
+            c.rounded (cx, row - 5, 19, 10, 3, tap ? pink : lavender);
+            arrow (c, cx + 20, cx + 39, row, muted);
+        }
+    }
+    else if (id == clock2)
+    {
+        const float division = v ? v - 1 : live[clockDiv];
+        sketch (c, cx - 40, mid, id, division / parameter (clockDiv).max, accent);
+    }
+    else if (lane < 0)
         sketch (c, cx - 40, mid, id, norm, accent);
     else
     {
@@ -1040,7 +1420,7 @@ void ScreenSp16::paintSlot (const Canvas& c, int s) const
             const int px = cx - 39 + k * 10;
             const uint32_t cv = cvId (lane * 8 + k);
             const int h = int (std::lround (live[cv] * depth * 14));
-            const bool focus = id == cv || (p.unit == Unit::ahead && int (v) == k);
+            const bool focus = id == cv || (p.unit == Unit::ahead && head (lane, true) == lane * 8 + k);
             const Ink ink = focus ? light : k >= length ? rule : bit (live[bitsId (lane)], k) ? accent : dim;
             c.box (px, mid - std::max (0, h), 8, std::abs (h) + 1, ink);
             if (focus)
@@ -1062,12 +1442,37 @@ void ScreenSp16::paintSlot (const Canvas& c, int s) const
         return;
     }
     char text[48];
-    formatParam (p, v, text, sizeof (text));
-    const auto size = Canvas::measure (text, large) <= w - 12 ? large :
-                      Canvas::measure (text, control) <= w - 12 ? control : sp16::Label;
-    const int half = std::min (cx - x, x + w - cx);
-    const int centre = Canvas::measure (text, size) <= 2 * half - 6 ? cx : x + w / 2;
-    c.center (centre - 60, y + (size == large ? 55 : 58), 120, text, held ? accent : light, size);
+    if (held)
+    {
+        // The finger may cover the knob row. Keep the precise value visible until release.
+        formatParam (p, v, text, sizeof (text));
+        const auto size = Canvas::measure (text, large) <= w - 12 ? large :
+                          Canvas::measure (text, control) <= w - 12 ? control : sp16::Label;
+        c.center (x, y + (size == large ? 55 : 58), w, text, accent, size);
+    }
+    else
+    {
+        Cue hint = cue (id, v, text);
+        if (p.unit == Unit::volts)
+        {
+            const int k = int (id - cvId (lane * 8));
+            const bool on = bit (live[bitsId (lane)], k), active = k < int (live[lengthId (lane)]);
+            const float st = interval (v, live[lane ? cvRange2 : cvRange1], live[quantize]);
+            std::snprintf (text, sizeof (text), "%+.1f st", st);
+            hint = { text, ! active ? "Outside loop" : on ? "Gate on" : "Hold previous" };
+        }
+        if (p.unit == Unit::ahead)
+        {
+            const int write = head (lane, true);
+            std::snprintf (text, sizeof (text), "Writes %c%02d", write < 8 ? 'A' : 'B', write % 8 + 1);
+            hint = { "Flip target", text };
+        }
+        if (id == eg2Decay && live[drone]) hint.effect = "Drone is on";
+        if (id == noiseTone && live[noiseLevel] == 0) hint.effect = "Noise muted";
+        const auto size = Canvas::measure (hint.title, control) <= w - 8 ? control : sp16::Label;
+        c.center (x, y + 49, w, hint.title, light, size);
+        c.center (x, y + 67, w, hint.effect, accent);
+    }
     fader (c, cx, L::faderY, p, norm, accent, held);
 }
 } // namespace psychic

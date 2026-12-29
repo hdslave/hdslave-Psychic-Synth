@@ -5,8 +5,13 @@ namespace psychic::sp16::layout
 {
 constexpr int width = 780, height = 285;
 constexpr int headerH = 46, mastX = 8, mastY = 3;
-constexpr int tabX = 231, tabY = 6, tabW = 106, tabH = 34, tabPitch = 110, tabCount = 3;
-constexpr int clockX = tabX + tabPitch * tabCount, runX = 694, runY = 6, runW = 78, runH = 34;
+constexpr int tabX = 231, tabY = 6, tabW = 79, tabH = 34, tabPitch = 83, tabCount = 3;
+constexpr int flowX = tabX + tabPitch * tabCount, clockX = flowX + tabPitch, runX = 694, runY = 6, runW = 78, runH = 34;
+
+// FLOW is an overlay. Its blocks are shortcuts back into the same twelve banks.
+constexpr int flowY = 50, flowPitch = 67, flowH = 60, flowAudio = 185, flowBottom = 253;
+constexpr int flowPitchX = 222, flowShapeX = 395, flowEgX = 560;
+constexpr int flowFxX = 169, flowBlendX = 492, flowOutX = 634;
 
 // Two voltage plots. One column includes its gate pad and half the segment to each neighbour.
 constexpr int columnX0 = 48, columnPitch = 72, laneY0 = 50, lanePitch = 96, laneH = 90;

@@ -10,6 +10,7 @@
 #include "../src/engine.h" // the Decimator alone: its impulse delay is measured below (testLatencyTail)
 #include "../src/melodee_screen.h"
 #include "../src/sample_screen.h"
+#include "../src/ui/sp16_layout.h"
 #include "../src/ui/font.h" // the page's glyphs, to read its text back (testScreenText)
 
 #include <clap/clap.h>
@@ -4123,12 +4124,15 @@ void testSp16GestureOrderAfterRefusal()
             return; // MPC build does not have the SP-16 screen
         if (! active)
             deactivate (a);
-        scr->on_open (a.plugin, 780, 285);
-        CHECK (scr->touch (a.plugin, 0, 394, 24)); // VOICE tab (DOWN)
-        scr->touch (a.plugin, 2, 394, 24);         // UP
-        CHECK (scr->touch (a.plugin, 0, 108, 130)); // slot 0 (vcoFreq) DOWN
-        CHECK (scr->touch (a.plugin, 1, 108, 100)); // MOVE -> queues BEGIN + VALUE
-        CHECK (scr->touch (a.plugin, 2, 108, 100)); // UP -> queues END
+        namespace L = psychic::sp16::layout;
+        constexpr int voiceX = L::tabX + L::tabPitch + L::tabW / 2, voiceY = L::tabY + L::tabH / 2;
+        constexpr int x = L::slotCentre (0), y = L::slotY0 + 44;
+        scr->on_open (a.plugin, L::width, L::height);
+        CHECK (scr->touch (a.plugin, 0, voiceX, voiceY)); // VOICE tab (DOWN)
+        scr->touch (a.plugin, 2, voiceX, voiceY);         // UP
+        CHECK (scr->touch (a.plugin, 0, x, y));      // slot 0 (vcoFreq) DOWN
+        CHECK (scr->touch (a.plugin, 1, x, y - 30)); // MOVE -> queues BEGIN + VALUE
+        CHECK (scr->touch (a.plugin, 2, x, y - 30)); // UP -> queues END
 
         struct Log
         {

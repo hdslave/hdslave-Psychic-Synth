@@ -1,6 +1,6 @@
 # hdslave Psychic for SP-16
 
-Psychic is a generative synth voice played by two sequencers of eight bits and eight voltages each. The sequencers rewrite their own bits as they run, so a pattern drifts. Save a pattern you like and recall it later.
+Psychic has one voice and two eight-step sequencers. A can move the main pitch and the wavefolder. B can move the second oscillator and filter. Either lane can trigger the voice. Start with a repeating loop, then raise Corrupt to let the notes or gates change as it plays.
 
 ![Two pitch lanes and their numbered gate pads. A03 is selected and four steps have changed since SAVE.](pattern.png)
 
@@ -12,13 +12,35 @@ Psychic is a generative synth voice played by two sequencers of eight bits and e
 
 Psychic makes its own notes from the two sequencers. Notes from the pads or MIDI play it too. With Run on, notes 36–43 play SEQ A's eight steps and 44–51 SEQ B's, and each 16 notes higher or lower move them an octave (at most three up and two down). With Run off, a note transposes the voice by its distance from note 60 and strikes it. This has not yet been tried with the SP-16's own pads.
 
+## Follow a sound in FLOW
+
+Tap **FLOW** while the pattern plays. The six encoders stay on the bank you came from. Try changing one while watching the map. Tap **BACK** to return, or tap a block to open its controls. The selector also closes the map without editing a step.
+
+![A sends seven semitones to the sine oscillator and increases Fold. B lowers both the modulator pitch and cutoff. The mixer feeds two paths into Blend.](flow.png)
+
+**Read a row from left to right.** The white outline is the playhead. **HELD** is the voltage the voice is using. In the example, A holds +3 V. At a range of one octave, that is 7.2 semitones. The Major scale snaps it to seven. With full pitch depth, the sine oscillator moves up seven semitones. A also increases Fold by 8.8 percentage points.
+
+| Tap | What changes |
+| --- | --- |
+| **A** or **B** | Edit that sequencer's gates, loop length, voltage range and random changes. A lit gate updates the voltage. A dark gate leaves it alone. |
+| **Sine pitch** or **Mod pitch** | A moves the main sine oscillator. B moves the triangle oscillator, which can bend the sine through FM even with its own mixer level down. |
+| **Fold** or **Cutoff** | A can add or remove harmonics through the wavefolder. B can move the filter. |
+| **Gate mix**, **EG1** or **EG2** | Both lanes can fire both envelopes. At 50/50, each gate hits at half strength. Coincident gates hit at full strength. Each EG1 amount sets how far pitch or tone moves and in which direction. EG2 shapes loudness unless Drone holds the voice open. |
+| **Mixer**, either audio path, **Blend** or **Volume** | Follow the audio along the bottom. In the example you hear 35% of the folded sound and 65% of that same sound after filtering. The upper path ends at Fold and the lower path at Filter. |
+
+The short bars under the four destinations show modulation depth. **Depth off** means the route is disconnected. **+0.0 st** means it's connected and contributing zero semitones right now. The numbers show the contribution of that lane alone, including keyboard or pad transposition. The two envelope bars follow the voice. Mix percentages and Volume show control settings.
+
+**Try it.** Start with INIT. Open **VOICE → OSCILLATORS**, then tap **FLOW**. Turn knob 3 down. The A playhead keeps moving as the pitch steps shrink. At zero, A can still fire the envelopes. Tap **Fold** and raise knob 4 to make A change the tone on each active step.
+
 ## PATTERN
 
-The mint trace shows lane **A** and the orange trace shows lane **B**. Each dot is a step voltage, from −5 V at the bottom to +5 V at the top. The middle line is zero. The curve connects the steps so you can see the shape of the pattern. The sound still steps between values.
+The mint trace shows lane **A** and the orange trace shows lane **B**. Each dot is a step voltage, from −5 V at the bottom to +5 V at the top. The middle line is zero. A staircase shows which voltages the loop will hold. A hollow dot shows the stored voltage of an off step. A dotted line connects it to the voltage held from the last lit step. When a loop has no lit steps, there is no staircase.
+
+Tap a step to see its voltage and interval in semitones (**st**) after CV Range and Quantize, before pitch depth or transposition. An off step reads **Holds previous**. A step past Length reads **Outside loop**. The two live held voltages appear below until you save a comparison. You can always see them in **FLOW**. The staircase previews the repeating pattern. A pad can override the held voltage, and Corrupt can rewrite a step after it sounds.
 
 - **EDIT** starts selected. Tap a dot or the plot around it to select a step. Drag up or down to change its voltage. The full range takes 160 pixels of travel. A sideways drag leaves the pitch alone.
-- **DRAW** lets you write a whole lane in one stroke. Touch the plot at the pitch you want, then sweep across it in either direction. Fast strokes fill the steps in between. Your finger stays assigned to the lane where it started. Tap **EDIT** to return to fine control. Leaving the page or loading a sound also turns off Draw.
-- **Gates** work the same in both modes. Tap a numbered pad below the curve to switch the gate on or off. A filled pad and solid dot mean on. Steps past the lane length are dimmed.
+- **DRAW** connects all the stored voltages with a smooth curve so you can write a whole lane in one stroke. Gates stay as they were. Touch the plot at the pitch you want, then sweep across it in either direction. Fast strokes fill the steps in between. Your finger stays assigned to the lane where it started. Tap **EDIT** to return to fine control. Leaving the page or loading a sound also turns off Draw.
+- **Gates** work the same in both modes. Tap a numbered pad below the plot to switch the gate on or off. A filled pad and solid dot mean on. Steps past the lane length are dimmed.
 - **Selection** has a white frame. Turn the selector to step through all 16 positions. Push to flip the gate. Knobs 1–4 follow the selected group of steps, **A 1-4**, **A 5-8**, **B 1-4** or **B 5-8**. Knobs 5 and 6 adjust that lane’s CV range and length.
 - **Playback** lights a bar above each playing step. It flashes on a hit. Diamonds inside the gate pads mark the write heads. Both heads can share a step in a chained pattern.
 - **Shortcuts** take you straight to the relevant bank. Tap the **A** or **B** label at left to edit length, corruption, range, write head and gates. Tap the clock or scale above the plot for **SEQ → CLOCK**. The eye turns once every four beats during playback.
@@ -34,10 +56,10 @@ Press and hold **HOLD TO COMPARE** to see the saved lanes in pink while the live
 | Button | What it does |
 | --- | --- |
 | **TRIG** | Fires both envelopes. |
-| **ADV** | Moves the stopped play heads one step. |
-| **RESET** | Returns the play heads to bit one. |
+| **ADV** | Moves both heads one step without striking the envelopes while the sequencers are stopped. |
+| **RESET** | Sets up both playheads to play step one on the next clock. |
 | **FLIP A**, **FLIP B** | Inverts the gate under that lane's write head. |
-| **SHIFT A**, **SHIFT B** | Rotates that lane's pattern one place to the right. |
+| **SHIFT A**, **SHIFT B** | Rotates that lane right. With Chain on, SHIFT A rotates the whole loop and SHIFT B moves the B head one step ahead. |
 | **SAVE**, **RECALL** | Stores both lanes, or brings them back. |
 
 Tap a button to press it. A button cannot be dragged.
@@ -50,7 +72,11 @@ Tap **VOICE** to shape the sound or **SEQ** to set up the sequencers. Tap a bank
 
 Each of the six vertical strips lines up with a knob. **Read the parameter names in the DriftOS knob row** below the editor. The first strip on the left follows knob 1, the last strip on the right follows knob 6.
 
-The small plots above the faders illustrate how each control works. In the sequence plots, each bar shows one of the eight voltages. On the step pages a white mark picks out the step you are editing.
+Read the two short lines on a strip to see what the control affects and how it is set. Touch a fader to see its exact value. Release to see the explanation again. The mini plots illustrate the settings. The bars on step pages show stored voltages. A white mark picks out the step.
+
+- **A > sine** and **B > mod** set pitch depth. **QTZ** passes the full intervals. Turning down shrinks them even when the sequencer is quantized.
+- **EG1 > sine** and **EG1 > mod** describe the beginning of a note. A positive amount starts high and falls back to pitch. A negative amount starts low and rises back.
+- **Randomize** shows what Corrupt can change. Up to halfway it can rewrite active voltages. Above halfway it can flip gates too. **Flip target** follows the actual write head, including when it crosses into the other lane with Chain on.
 
 - **Drag a fader vertically** to move it with your finger. For smaller adjustments on continuous controls, start above the fader or drag sideways. Up or right raises the value. Down or left lowers it. The first movement sets the direction and keeps that strip selected until you lift.
 - **Tap a stepped control** to cycle its values, or drag it one step per 16 pixels. A tap at the last value wraps to the first.
@@ -76,4 +102,4 @@ The small plots above the faders illustrate how each control works. In the seque
 
 The host lists these twelve pages as its remote-control pages, and the encoders follow the page on the screen. The nine performance buttons stay on PATTERN.
 
-The PATTERN pictures come from the ARM plug-in under emulation. VOICE and SEQ show the DriftOS desktop preview with the SP-16 Classic theme, including the knob row. Touch response, audio load and the sound on the SP-16 still need a hardware test.
+The PATTERN and FLOW pictures come from the ARM plug-in under emulation. VOICE and SEQ show the DriftOS desktop preview with the SP-16 Classic theme, including the knob row. Touch response, audio load and the sound on the SP-16 still need a hardware test.

@@ -356,7 +356,7 @@ void testDescriptorAndExtensions()
     CHECK (factory->get_plugin_count (factory) == 1);
     const auto* d = factory->get_plugin_descriptor (factory, 0);
     CHECK (d && std::strcmp (d->id, "com.hdslave.psychic") == 0);
-    CHECK (d && std::strcmp (d->version, "0.3.3-sp16.2") == 0);
+    CHECK (d && std::strcmp (d->version, "0.3.3-sp16.3") == 0);
     Inst i;
     CHECK (i.screen->struct_size >= sizeof (sixteen_plugin_screen_t) && i.screen->version == SIXTEEN_SCREEN_VERSION);
     CHECK (i.p->get_extension (i.p, CLAP_EXT_REMOTE_CONTROLS_COMPAT) == i.remote);
@@ -1029,6 +1029,131 @@ void testRender()
     k.close();
 }
 
+// Check the real plug-in's screen feed through the CLAP boundary. An off step changes
+// the head, but neither editing an old cell nor crossing a rest can change the held CV.
+void testFlow()
+{
+    using namespace ParamId;
+    resetLog();
+    Inst i;
+    i.open();
+    Surface s;
+    std::vector<sixteen_screen_rect_t> rects;
+    auto paint = [&] {
+        CHECK (i.render (s, false, rects) > 0);
+        Surface reference;
+        CHECK (i.render (reference, true, rects) == 1 && s.sameCanvas (reference) && s.outsideIntact());
+    };
+    auto region = [&] (int x, int y, int w, int h) {
+        std::vector<uint32_t> pixels;
+        for (int j = y; j < y + h; ++j)
+            pixels.insert (pixels.end(), s.px.begin() + j * s.stride + x, s.px.begin() + j * s.stride + x + w);
+        return pixels;
+    };
+    auto held = [&] { return region (110, L::flowY + 31, 78, 24); };
+    auto pitch = [&] { return region (L::flowPitchX, L::flowY + 23, 165, 26); };
+    auto map = [&] { i.tap (L::flowX + 25, 20); };
+    i.flush ({ { bits1, 5 }, { cv1First, .5 }, { cv1First + 1, -.5 }, { cv1First + 2, -.25 } });
+    map();
+    paint();
+    const auto initial = held(), zero = pitch();
+    CHECK (lastSuggested() == 9);
+    CHECK (i.screen->selector_push (i.p)); // close FLOW without flipping the selected gate
+    CHECK (i.get (bits1) == 5);
+    auto advanceOnce = [&] {
+        i.tap (buttonX (1), buttonY);
+        i.block (false);
+        map();
+        paint();
+    };
+    advanceOnce();
+    const auto first = held(), firstPitch = pitch();
+    CHECK (first != initial && firstPitch != zero);
+    i.flush ({ { cv1First, -.8 } });
+    map();
+    advanceOnce();
+    CHECK (first == held() && firstPitch == pitch());
+    i.flush ({ { cvRange1, .4 } });
+    paint();
+    CHECK (first == held() && firstPitch != pitch());
+    i.flush ({ { vcoSeq1Amt, 0.0 } });
+    paint();
+    CHECK (pitch() != zero); // disconnected and connected at 0 st look different
+    map();
+    advanceOnce();
+    CHECK (first != held());
+    i.flush ({ { order, 1.0 }, { blend, .8 }, { drone, 1.0 }, { egTrigMix, 1.0 } });
+    paint();
+    const auto paths = region (L::flowFxX, L::flowAudio, 280, 68);
+    i.flush ({ { order, 2.0 }, { volume, 0.0 } });
+    paint();
+    CHECK (paths != region (L::flowFxX, L::flowAudio, 280, 68));
+    CHECK (i.render (s, false, rects) == 0);
+    // Only the meter block updates as the envelopes decay. The timer must go quiet again.
+    i.flush ({ { drone, 0.0 }, { eg1Decay, .45 }, { eg2Decay, .5 } });
+    map();
+    i.tap (buttonX (0), buttonY);
+    i.block (false, 128);
+    map();
+    paint();
+    const auto meterBar = region (L::flowEgX, L::flowY + 45, 212, 80);
+    const clap_id timerId = hostLog.timers.begin()->first;
+    hostLog.redraws = 0;
+    i.block (false, 256);
+    i.timer->on_timer (i.p, timerId);
+    CHECK (hostLog.redraws == 1);
+    CHECK (i.render (s, false, rects) == 1 && rects.front().x == L::flowEgX);
+    CHECK (meterBar != region (L::flowEgX, L::flowY + 45, 212, 80));
+    for (int j = 0; j < 90; ++j) i.block (false, 256);
+    paint();
+    hostLog.redraws = 0;
+    i.timer->on_timer (i.p, timerId);
+    CHECK (hostLog.redraws == 0);
+    const auto state = i.snapshot();
+    const int marks = hostLog.marks;
+    i.out.list.clear();
+    auto jump = [&] (int x, int y, clap_id pageId) {
+        i.tap (x, y);
+        CHECK (lastSuggested() == pageId);
+        paint();
+        map();
+        paint();
+        CHECK (lastSuggested() == pageId);
+    };
+    jump (40, 78, 7);
+    jump (40, 151, 8);
+    jump (270, 152, 1);
+    jump (420, 78, 3);
+    jump (420, 152, 4);
+    jump (611, 120, 5);
+    jump (60, 209, 2);
+    jump (293, 197, 3);
+    jump (293, 238, 4);
+    jump (700, 207, 5);
+    map();
+    paint();
+    CHECK (i.snapshot() == state && i.out.list.empty() && hostLog.marks == marks);
+    // EDIT previews the last active step even across the wrap point of a short, chained ring.
+    // Changing a held source repaints the rest. Editing a disabled cell cannot move that line.
+    i.showTab (0);
+    i.flush ({ { bits1, 0 }, { bits2, 2 }, { length1, 3 }, { length2, 2 }, { chain, 1 },
+               { cv1First, 0.0 }, { cv2First + 1, .6 } });
+    paint();
+    auto firstRest = [&] { return region (L::column (0) + 9, L::lane (0) + 8, 18, 46); };
+    const auto high = firstRest();
+    i.flush ({ { cv2First + 1, -.6 } });
+    paint();
+    CHECK (high != firstRest());
+    const auto low = firstRest();
+    i.flush ({ { cv1First, .9 } });
+    paint();
+    CHECK (low == firstRest());
+    i.flush ({ { chain, 0 } });
+    paint();
+    CHECK (low != firstRest()); // all gates off on A
+    i.close();
+}
+
 // Redraw requests: none while closed, one per change until the next render, none when nothing on the page moves; the
 // timer while open only, asking only while something animates.
 void testRedraws()
@@ -1321,7 +1446,7 @@ void testBugRegressions()
         CHECK (i.render (s, true, rects, 16, 1040) == 1);
         const int cx = L::slotCentre (1);
         CHECK (s.px[(size_t) (L::faderY * s.stride + cx)] == 0xff0c0b1b);
-        CHECK (s.px[(size_t) ((L::faderY - 4) * s.stride + cx)] == 0xff51f2d2);
+        CHECK (s.px[(size_t) ((L::faderY - 4) * s.stride + cx)] == 0xffb5a4ff); // EG1 is lavender
         CHECK (s.px[(size_t) ((L::faderY - 9) * s.stride + cx)] == 0xff1c1c32);
         i.close();
     }
@@ -1393,6 +1518,15 @@ void capture()
     shot ("psychic-sp16-seq-a.png", 20000);
     i.showPage (8);
     shot ("psychic-sp16-seq-steps.png", 20000);
+    // A sounding example of a series patch, with a nonzero interval on each lane.
+    i.block (false);
+    using namespace ParamId;
+    i.flush ({ { cv1First, .6 }, { cv2First, -.4 }, { vcwSeq1Amt, .75 }, { vcfSeq2Amt, .5 },
+               { order, 1 }, { blend, .65 }, { eg2Decay, .65 } });
+    i.beats = 0;
+    for (int n = 0; n < 4; ++n) i.block (true, 128);
+    i.tap (L::flowX + 30, 20);
+    shot ("psychic-sp16-flow.png", 20100);
     i.close();
 }
 } // namespace
@@ -1428,6 +1562,7 @@ int main (int argc, char** argv)
         { "unfinished drags", testUnfinishedDrags },
         { "state", testState },
         { "render", testRender },
+        { "live signal flow", testFlow },
         { "redraws and the timer", testRedraws },
         { "minimal host", testMinimalHost },
         { "version 1", testVersion1 },

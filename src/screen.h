@@ -31,6 +31,9 @@ struct ScreenFeed
     // Five bits per physical cell: play A, write A, play B, write B. Cell 16 means no play head yet.
     std::atomic<uint32_t> heads{16u | (16u << 10) | (8u << 15)};
     std::atomic<uint32_t> hits[2]{};
+#ifdef PSYCHIC_SP16
+    std::atomic<float> held[2]{}, shift[2]{}, envelope[2]{};
+#endif
 };
 
 class Screen

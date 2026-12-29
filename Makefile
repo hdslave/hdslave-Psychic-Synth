@@ -31,7 +31,7 @@ $(OUT)/Psychic.clap: $(SOURCES) $(HEADERS) src/exports.map Makefile
 	@mkdir -p $(OUT)
 	$(CXX) $(CXXFLAGS) $(SOURCES) $(LDFLAGS) -o $@
 
-$(OUT)/host: tests/host.cpp tests/wav.h src/melodee_screen.h src/sample_screen.h src/ui/font.h src/engine.h src/params.h Makefile
+$(OUT)/host: tests/host.cpp tests/wav.h src/melodee_screen.h src/sample_screen.h src/ui/font.h src/ui/sp16_layout.h src/engine.h src/params.h Makefile
 	@mkdir -p $(OUT)
 	$(CXX) -std=c++17 -O2 $(WARN) -Ithird_party/clap/include tests/host.cpp -ldl -pthread -o $@
 
@@ -68,7 +68,7 @@ clean:
 # and its timer. Nothing above changes with it.
 SP16_CXX ?= arm-linux-gnueabi-g++
 SP16_OPT := -O3 -march=armv7-a -mtune=cortex-a9 -mfpu=neon -mfloat-abi=softfp -ffp-contract=fast -fno-math-errno -fno-trapping-math
-SP16_FLAGS := -DPSYCHIC_SP16 -DPSYCHIC_VERSION='"0.3.3-sp16.2"' -Ithird_party/sp16plugins
+SP16_FLAGS := -DPSYCHIC_SP16 -DPSYCHIC_VERSION='"0.3.3-sp16.3"' -Ithird_party/sp16plugins
 SP16_SOURCES := $(SOURCES) src/screen_sp16.cpp
 SP16_HEADERS := $(HEADERS) $(wildcard third_party/sp16plugins/sixteen/*.h)
 SP16_RUN ?= qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot
@@ -87,7 +87,7 @@ $(OUT)/preview/data/driftos/Plugins/Psychic.clap: $(SP16_SOURCES) $(SP16_HEADERS
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) $(SP16_FLAGS) $(SP16_SOURCES) $(filter-out -static-libgcc -static-libstdc++,$(LDFLAGS)) -o $@
 
-$(OUT)/sp16/host: tests/host.cpp tests/wav.h src/melodee_screen.h src/ui/font.h src/engine.h src/params.h Makefile
+$(OUT)/sp16/host: tests/host.cpp tests/wav.h src/melodee_screen.h src/ui/font.h src/ui/sp16_layout.h src/engine.h src/params.h Makefile
 	@mkdir -p $(@D)
 	$(SP16_CXX) $(SP16_TEST_FLAGS) tests/host.cpp -static-libstdc++ -static-libgcc -ldl -pthread -o $@
 

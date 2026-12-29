@@ -91,7 +91,7 @@ class ScreenSp16
     int slot = -1, bitIndex = -1, originX = 0, originY = 0, axis = 0;
     uint32_t dragId = CLAP_INVALID_ID;
     float originValue = 0.0f, lastSent = 0.0f;
-    bool drawMode = false, onGate = false, gesture = false, cancelled = false;
+    bool flow = false, drawMode = false, onGate = false, gesture = false, cancelled = false;
     int pressed = -1;
     bool pressPending = false;
     uint32_t pressedAt = 0;
@@ -102,6 +102,8 @@ class ScreenSp16
     bool haveMemory = false, painted = false;
     int canvasW = width, canvasH = height, shownTab = -1;
     uint32_t heads = 0, hits[2] {}, hitAt[2] {}, shownNow = 0, shownSteady = 0;
+    float heldCv[2] {}, shift[2] {};
+    int meters[2] {};
     int flash[2] {}, ringFrame = 0, buttonLevel = 0;
     bool spinning = false;
     uint64_t lastOrbitClock = 0;
@@ -114,6 +116,7 @@ class ScreenSp16
     bool comparing() const { return drag == Drag::compare && haveMemory && ! cancelled; }
     float plotted (uint32_t id) const { return comparing() ? saved (id) : live[id]; }
     bool cellChanged (int cell) const;
+    int loopSource (int cell) const;
     int orbitAt (uint32_t now, uint64_t clock, bool moving) const;
     int flashAt (int s, uint32_t now, uint32_t serial) const;
     int buttonAt (uint32_t now) const;
@@ -124,6 +127,11 @@ class ScreenSp16
     void standalone (uint32_t id, float value, Sp16Edits& out);
     bool touchPattern (int x, int y, Sp16Edits& out);
     bool touchBank (int x, int y);
+    bool touchFlow (int x, int y);
+    int meter (int s) const;
+    void paintFlowLane (const sp16::Canvas& c, int s) const;
+    void paintFlowEg (const sp16::Canvas& c) const;
+    void paintFlowAudio (const sp16::Canvas& c) const;
     void paintHeader (const sp16::Canvas& c) const;
     void paintLanes (const sp16::Canvas& c) const;
     void paintReadout (const sp16::Canvas& c) const;

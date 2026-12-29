@@ -215,6 +215,17 @@ void publishScreen (Plugin& p)
             moved = true;
         }
         p.lastHit[s] = hit;
+#ifdef PSYCHIC_SP16
+        const float held = p.engine.screenHeld (s), shift = p.engine.screenShift (s);
+        if (held != p.feed.held[s].load (std::memory_order_relaxed) || shift != p.feed.shift[s].load (std::memory_order_relaxed))
+        {
+            p.feed.held[s].store (held, std::memory_order_relaxed);
+            p.feed.shift[s].store (shift, std::memory_order_relaxed);
+            moved = true;
+        }
+        // Only FLOW polls these on the screen timer. A decay never requests paints at audio-block rate.
+        p.feed.envelope[s].store (p.engine.screenMeter (s), std::memory_order_relaxed);
+#endif
     }
     if (heads != p.feed.heads.load (std::memory_order_relaxed))
     {
