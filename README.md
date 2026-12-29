@@ -1,6 +1,6 @@
 # hdslave Psychic
 
-**Download** · [MPC Sample 0.3.3](https://github.com/hdslave/hdslave-Psychic-Synth/releases/download/v0.3.3/hdslave-Psychic-MPC-Sample-v0.3.3.zip)
+**Download** · [MPC Sample 0.3.3](https://github.com/hdslave/hdslave-Psychic-Synth/releases/download/v0.3.3/hdslave-Psychic-MPC-Sample-v0.3.3.zip) · [SP-16 0.3.5-sp16.1](https://github.com/hdslave/hdslave-Psychic-Synth/releases/download/sp16-v0.3.5-sp16.1/Psychic-0.3.5-sp16.1-SP-16.zip)
 
 > **Work in progress.**
 
