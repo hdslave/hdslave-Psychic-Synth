@@ -455,12 +455,13 @@ std::vector<uint8_t> saveState (Instance& a)
     CHECK (a.state->save (a.plugin, &os));
     return saved;
 }
-bool loadState (Instance& b, const std::vector<uint8_t>& saved)
+bool loadState (Instance& b, const std::vector<uint8_t>& saved, bool failAtEnd = false, size_t chunk = 4096)
 {
-    struct Reader { const std::vector<uint8_t>* v; size_t at; } reader { &saved, 0 };
+    struct Reader { const std::vector<uint8_t>* v; size_t at; bool fail; size_t chunk; } reader { &saved, 0, failAtEnd, chunk };
     clap_istream is { &reader, [] (const clap_istream* s, void* to, uint64_t n) -> int64_t {
         auto* r = static_cast<Reader*> (s->ctx);
-        const size_t k = std::min<size_t> ((size_t) n, r->v->size() - r->at);
+        if (r->fail && r->at == r->v->size()) return -1;
+        const size_t k = std::min<size_t> (std::min<size_t> ((size_t) n, r->chunk), r->v->size() - r->at);
         std::memcpy (to, r->v->data() + r->at, k);
         r->at += k;
         return (int64_t) k;
@@ -496,6 +497,24 @@ void testState()
     std::vector<uint8_t> valuesOnly (saved.begin(), saved.end() - (4 + 8 + 24 * 8));
     Instance c;
     CHECK (loadState (c, valuesOnly) && c.value ("Bits 2") == 77);
+
+    // Only clean EOF at the legacy boundary means "no buffer". Partial tags, headers,
+    // bodies and stream errors must leave the current patch and host display intact.
+    Instance target;
+    const auto original = saveState (target);
+    const int before = rescans;
+    for (size_t end = valuesOnly.size() + 1; end < saved.size(); ++end)
+        CHECK (! loadState (target, { saved.begin(), saved.begin() + end }));
+    CHECK (! loadState (target, valuesOnly, true));
+    auto broken = saved;
+    broken[valuesOnly.size()] ^= 1;
+    CHECK (! loadState (target, broken));
+    broken = saved;
+    broken[valuesOnly.size() + 9] = 0x20; // more than 4096 buffer pairs
+    CHECK (! loadState (target, broken));
+    CHECK (saveState (target) == original && rescans == before);
+    CHECK (loadState (target, saved, false, 1));
+    CHECK (rescans == before + 1 && target.value ("Bits 2") == 77);
 
     // The buffer travels with the state: Save in one, change the bits, save the state; loaded in another, Recall
     // brings back the saved bits.
@@ -606,6 +625,24 @@ void testPanic()
         });
         CHECK (soundsIn (l, 0, 6000) && silentFrom (std::vector<float> (l.begin(), l.begin() + 12000), 6000 + 128)
                && soundsIn (l, 12000, 18000));
+    }
+    // A pad silenced on the same sample cannot win the loudest-pad tie on the next strike.
+    {
+        auto strike = [&] (bool first) {
+            Instance a;
+            a.setup ({ { "Seq 1 CV 1", -0.8 }, { "Seq 1 CV 2", 0.8 }, { "CV Range 1", 1.0 },
+                       { "VCO Seq 1 Amt", 1.0 }, { "Run", 1.0 } });
+            std::vector<float> audio;
+            a.render (4096, 128, audio, r, stopped, [&] (uint64_t at, uint32_t, Events& e) {
+                if (at != 0) return;
+                if (first) e.note (0, CLAP_EVENT_NOTE_ON, 36, 1.0);
+                e.note (0, CLAP_EVENT_NOTE_CHOKE, 36, 0.0);
+                e.note (0, CLAP_EVENT_NOTE_ON, 37, 0.4);
+            });
+            return audio;
+        };
+        const auto single = strike (false);
+        CHECK (soundsIn (single, 0, 4096) && strike (true) == single);
     }
     // Same frame, in the order sent: note then choke is silent; choke then note sounds.
     {
@@ -1713,6 +1750,41 @@ void testClockChanges()
         const long next = std::string (to) == "1/16" ? 54000 : std::string (to) == "1/4" ? 72000 : 56000;
         CHECK (std::find (hits.begin(), hits.end(), 48000L) != hits.end() && std::find (hits.begin(), hits.end(), next) != hits.end());
     }
+    // The screen consumes actual gate edges. Neither pausing Run nor changing B's clock is a hit.
+    {
+        psychic::Engine engine;
+        for (const auto& p : psychic::paramTable) engine.set (p.id, p.def);
+        engine.set (psychic::ParamId::bits2, 255);
+        engine.prepare (48000);
+        engine.transport (true, 0, 120, 32);
+        float audio[32];
+        engine.render (audio, nullptr, 32);
+        CHECK (engine.screenHitFrame (1) == 0);
+        engine.set (psychic::ParamId::run, 0);
+        const auto paused = engine.screenHitFrame (1);
+        engine.set (psychic::ParamId::run, 1);
+        CHECK (engine.screenHitFrame (1) == paused);
+        engine.set (psychic::ParamId::clock2, 6);
+        CHECK (engine.screenHitFrame (1) == 0);
+    }
+    // Two controls at the same sample must land on the same grid in either event order.
+    for (const bool secondFirst : { false, true })
+    {
+        Instance a;
+        auto p = clickPatch (a, 0);
+        p.push_back ({ "Bits 2", 255 });
+        p.push_back ({ "EG Trig Mix", 1.0 });
+        a.setup (p);
+        a.render (55000, 128, l, r, from0, [&] (uint64_t at, uint32_t n, Events& e) {
+            if (at > 41000 || at + n <= 41000) return;
+            const auto time = (uint32_t) (41000 - at);
+            const auto clockB = [&] { e.param (time, a.id ("Clock 2"), a.valueOf ("Clock 2", "1/16")); };
+            if (secondFirst) clockB();
+            e.param (time, a.id ("Clock Div"), a.valueOf ("Clock Div", "1/4"));
+            if (! secondFirst) clockB();
+        });
+        CHECK ((onsets (l) == std::vector<long> { 0, 12000, 24000, 36000, 42000, 48000, 54000 }));
+    }
     // Clock Div changed on a step of Clock 2's own grid (1/8T: frame 40,000) leaves Clock 2 alone: its step plays.
     {
         Instance a;
@@ -1958,6 +2030,16 @@ void testOffsetsThroughLoops()
         a.render (24000, 128, l, r, from0);
         CHECK ((onsets (l) == std::vector<long> { 0 }));
     }
+    // A shift made after the loop's last clock must survive the wrap before another step.
+    {
+        Instance a;
+        auto p = clickPatch (a, 1);
+        p.insert (p.end(), { { "Bits 2", 0 }, { "Length 1", 4 }, { "Length 2", 4 },
+                             { "Chain Seq", 1.0 }, { "EG Trig Mix", 1.0 } });
+        a.setup (p);
+        a.render (384000, 128, l, r, loop, a.pressAt ({ { 186000, "Bit Shift 2" } }));
+        CHECK ((stepsOf (onsets (l), 12000) == std::vector<long> { 0, 8, 23, 31 }));
+    }
     // Run off holds the sequence (no steps), Run on goes on from where it held at the next clock. Bits 1 and 3 on.
     {
         Instance a;
@@ -2200,6 +2282,10 @@ void testHostEdges()
     {
         Instance a;
         double v = -1.0;
+        for (const char* bad : { "", "inf", "nan", "1garbage", "pressed?" })
+            CHECK (! a.params->text_to_value (a.plugin, a.id ("Recall"), bad, &v));
+        CHECK (a.valueOf ("Recall", "Press") == 0.0 && a.valueOf ("Recall", "Pressed") == 1.0);
+        CHECK (a.valueOf ("Recall", "0") == 0.0 && a.valueOf ("Recall", " 1 ") == 1.0);
         CHECK (! a.params->text_to_value (a.plugin, a.id ("Cutoff"), "", &v));
         CHECK (! a.params->text_to_value (a.plugin, a.id ("Cutoff"), "nan", &v));
         CHECK (! a.params->text_to_value (a.plugin, a.id ("Volume"), "inf %", &v));
@@ -3340,6 +3426,13 @@ void testScreenPressSleep()
         std::vector<uint32_t> ids (3);
         screen->controls (a.plugin, ids.data());
         CHECK (ids[0] == MELODEE_SCREEN_NO_CONTROL); // a button's row: Trigger
+        CHECK (key (MELODEE_SCREEN_PUSH));
+        // A real deactivation discards the old press. Sleeping while still active must keep a new one.
+        deactivate (a);
+        reactivate (a);
+        std::vector<float> silent, right;
+        a.render (2048, 128, silent, right, stopped);
+        CHECK (std::all_of (silent.begin(), silent.end(), [] (float v) { return v == 0.0f; }));
         CHECK (key (MELODEE_SCREEN_PUSH));
         std::this_thread::sleep_for (std::chrono::milliseconds (520)); // the sleeping host: no process calls
         std::vector<float> l, r;

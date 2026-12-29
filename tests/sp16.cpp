@@ -356,7 +356,7 @@ void testDescriptorAndExtensions()
     CHECK (factory->get_plugin_count (factory) == 1);
     const auto* d = factory->get_plugin_descriptor (factory, 0);
     CHECK (d && std::strcmp (d->id, "com.hdslave.psychic") == 0);
-    CHECK (d && std::strcmp (d->version, "0.3.3-sp16.7") == 0);
+    CHECK (d && std::strcmp (d->version, "0.3.5-sp16.1") == 0);
     Inst i;
     CHECK (i.screen->struct_size >= sizeof (sixteen_plugin_screen_t) && i.screen->version == SIXTEEN_SCREEN_VERSION);
     CHECK (i.p->get_extension (i.p, CLAP_EXT_REMOTE_CONTROLS_COMPAT) == i.remote);
@@ -689,6 +689,16 @@ void testPatternTools()
     i.flush();
     CHECK (changedIds (both, i.snapshot()) == std::vector<clap_id> { bitsOf (0) });
 
+    // DRAW is armed but the finger is up. A load must protect the new pattern from the next tap.
+    i.load (state);
+    i.flush();
+    i.out.list.clear();
+    i.tap (start, top);
+    i.flush();
+    CHECK (i.snapshot() == initial && i.out.gestures() == 0);
+    i.tap (edit, mode);
+    i.tap (draw, mode);
+
     // Loading a project cancels drawing, including any edits still queued for the engine.
     CHECK (i.touch (SIXTEEN_TOUCH_DOWN, start, bottom));
     CHECK (i.touch (SIXTEEN_TOUCH_MOVE, end, top));
@@ -989,6 +999,12 @@ void testRender()
     check ("let go");
     i.showPage (6);
     check ("SEQ A");
+    // CV changes affect the plots, but the Gates grid shows only the mask and length.
+    i.flush ({ { ParamId::cv1First, 0.333 } });
+    check ("edit a sequence voltage");
+    for (const auto& r : rects)
+        CHECK (L::slotCentre (4) < r.x || L::slotCentre (4) >= r.x + r.width ||
+               L::bitY (2) < r.y || L::bitY (2) >= r.y + r.height);
     i.tap (L::bitX (4, 2) + 5, L::bitY (2) + 5);
     i.flush();
     check ("a bit");
@@ -1455,6 +1471,51 @@ void testBugRegressions()
         i.close();
     }
 
+    // Close an accepted gesture even if the device deactivates before the finger lifts.
+    // A touch still inside the dead zone has no BEGIN, so it needs no END.
+    for (const bool moved : { false, true })
+    {
+        resetLog();
+        Inst i;
+        i.open();
+        i.showPage (0);
+        const int sx = L::slotCentre (0), sy = L::slotY0 + 40;
+        CHECK (i.touch (SIXTEEN_TOUCH_DOWN, sx, sy));
+        if (moved) CHECK (i.touch (SIXTEEN_TOUCH_MOVE, sx, sy - 30));
+        i.flush();
+        CHECK (i.out.open.empty() == ! moved);
+        i.p->stop_processing (i.p);
+        i.p->deactivate (i.p);
+        CHECK (i.p->activate (i.p, 44100.0, 1, 256));
+        CHECK (i.p->start_processing (i.p));
+        i.flush ({ { ParamId::vcoFreq, 0.2 } });
+        CHECK (i.out.open.empty() && ! i.out.unbalanced);
+        CHECK (i.out.count (CLAP_EVENT_PARAM_GESTURE_END, ParamId::vcoFreq) == (moved ? 1 : 0));
+        i.touch (SIXTEEN_TOUCH_MOVE, sx, sy - 80);
+        i.touch (SIXTEEN_TOUCH_UP, sx, sy - 80);
+        i.flush();
+        CHECK (std::fabs (i.get (ParamId::vcoFreq) - 0.2) < 1e-6);
+        CHECK (i.out.open.empty() && ! i.out.unbalanced);
+        i.close();
+    }
+    // 42 taps occupy 126 of 128 commands. A drag whose BEGIN could not fit cannot end on load.
+    {
+        resetLog();
+        Inst i;
+        i.open();
+        const auto saved = i.save();
+        for (int n = 0; n < 42; ++n)
+            i.tap (L::runX + 30, L::runY + 15);
+        i.showPage (0);
+        const int sx = L::slotCentre (0), sy = L::slotY0 + 40;
+        CHECK (i.touch (SIXTEEN_TOUCH_DOWN, sx, sy));
+        CHECK (i.touch (SIXTEEN_TOUCH_MOVE, sx, sy - 30));
+        i.load (saved);
+        i.touch (SIXTEEN_TOUCH_UP, sx, sy - 30);
+        i.flush();
+        CHECK (i.out.gestures() == 84 && i.out.open.empty() && ! i.out.unbalanced);
+        i.close();
+    }
     // Bug 2.1: a state loaded mid-drag ends the drag; the next MOVE sends nothing over the loaded value.
     {
         Inst other;

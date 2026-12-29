@@ -29,13 +29,23 @@ Built for the Akai MPC Sample running [Melodee](https://github.com/keremimo/melo
 
 Its sequencers lock tightly to the host transport and beat grid. Under **hdslaveOS**, Psychic draws its animated **Contact Sheet** screen comparing saved and live steps side by side with direct per-cell gate and voltage editing.
 
-Version 0.3.3. Not yet run on the MPC: it is checked in Melodee's build image and loads in hdslaveOS's CLAP host
-(`clap_check`), but nobody has played it on the device yet. The 0.3.0 drum map and banks (below) have not been tried
-on the device either. 0.3.2 fixes state/preset sync across inactive and active `paramsFlush`, synchronizes audio-thread
-state handoff, guards null output buffers and clears `constant_mask`; 0.3.1 kept refused reports for desktop hosts.
+Version **0.3.5** passed the plug-in tests in Melodee's build image and played in the hdslaveOS CLAP test host.
+Testing on the MPC, including the drum map and pad banks, is pending.
+
+Version 0.3.2 fixes state and preset sync across inactive and active `paramsFlush`, synchronizes audio-thread
+state handoff, guards null output buffers and clears `constant_mask`. Version 0.3.1 kept refused reports for desktop hosts.
 Besides the MUTE and ERASE keys (below), 0.3.3 fixes a released Run-off note transposing every preset loaded after it,
 steps lost to short loops and locates at slow Clock Divs, the host left showing a page's older value when it set the
 same parameter in that block, and names and values cut on the page's cards.
+
+### Changes in 0.3.5 and desktop CLAP 0.1.6
+
+- Turning both clocks on the same sample produces the same rhythm in either order. In Chain Seq, a shift of the
+  second head just before a loop or jump survives the return to the song grid. A step flashes when its gate fires.
+- Loading a state still accepts older saves with no sequence buffer. An incomplete buffer leaves the current patch
+  untouched. The desktop wrapper also checks that all 128 MIDI controller assignments arrived before applying a patch.
+- On MPC and SP-16, a choke and a quieter pad on the same frame play the new pad's pitch. Reactivating the instrument
+  drops old page presses and edits. A successful load asks the host to refresh its controls.
 
 ## Donate
 
@@ -229,7 +239,8 @@ The test build renders each preset as `build/demo-<key>.wav` to listen to.
 
 - A clock lands on every multiple of Clock Div, counted from the song's top, while the host plays. With Swing, every
   second clock is late. Play from the top plays bit 1 on its first frame, and each later step lands on its frame.
-  Clock Div (or Clock 2) changed on a step's frame still plays that step, then goes on on the new grid.
+  Changing Clock Div or Clock 2 takes effect before that frame's clocks. A step due on the new grid
+  on that frame plays once, even if both controls change together.
 - A Play places each play head by the song's place: the clock's number from the top, round its ring. So Play from the
   top always starts both sequences at bit 1, and polymeters line up the same way each time. A pre-roll before the
   top plays the ring's last bits, and bit 1 lands on the top.
@@ -280,14 +291,15 @@ division (the clock is the host's), and the panel's button combinations (each fu
 ## Cost
 
 One voice, run at twice the host's rate (so FM, folding and the filter stay clean) and filtered back down with a
-half-band FIR. Instructions a 128-frame block takes, from `tools/bench.sh` (callgrind):
+half-band FIR. Callgrind counted these instructions per 128-frame block at 48 kHz over four seconds
+in the Melodee profiler image (`tools/bench.sh 4`).
 
-| Case | Instructions | Share of one A55 core at 1 instruction a cycle |
-|---|---|---|
-| Everything busy (Drone, FM, ring, noise, folding moved by EG1 and the Mod VCO, resonance, both sequencers corrupting on their own clocks) | about 86,000 | 1.8 % |
-| The default patch at 1/16 with a little Corrupt | about 84,000 | 1.8 % |
-| The same with two knobs turning all the time (Cutoff and Fold every 16 frames) | about 96,000 | 2.0 % |
-| Stopped | about 840 | 0.02 % |
+| Case | 0.3.3 | 0.3.5 |
+|---|---:|---:|
+| Everything busy (Drone, FM, ring, noise, folding moved by EG1 and the Mod VCO, resonance, both sequencers corrupting on their own clocks) | 85,506 | 85,506 |
+| The default patch at 1/16 with a little Corrupt | 84,224 | 84,224 |
+| The same with Cutoff and Fold moving every 16 frames | 96,525 | 96,525 |
+| Stopped | 840 | 840 |
 
 While both envelopes are idle and the VCAs closed, the oscillators and filter are skipped. A knob's change is worked
 out every 8 frames; the envelopes' and Noise Tone's rates (which need `exp` and `pow`) only when those knobs move. The real share on the MPC
@@ -405,11 +417,12 @@ guards) and version 0.3.3 leave all 63 fingerprints as they were: no scenario lo
 
 ## Build for SP-16
 
-Version **0.3.3-sp16.7** is the edition for the SP-16 running DriftOS (32-bit ARM Linux, Cortex-A9).
+Version **0.3.5-sp16.1** is the edition for the SP-16 running DriftOS (32-bit ARM Linux, Cortex-A9).
 It is built from these sources with `PSYCHIC_SP16` defined. The engine, the CLAP id, the parameters (ids, ranges and
-choices), the presets and the state format are those of 0.3.3, so a state saved by one edition loads in the other. It
-has 0.3.3's fixes to the notes, jumps and reports the two share. The
-define adds the SP-16 page (`org.sixteen.screen/2`, and `/1` for older hosts), twelve `clap.remote-controls` pages
+choices), presets and state format match MPC 0.3.5. Both editions read saves from 0.3.3.
+Loading a patch or deactivating the plug-in cancels any finger edits and exits DRAW. The next tap
+selects a step without overwriting its voltage. The host receives one end for each open gesture.
+The SP-16 define adds the SP-16 page (`org.sixteen.screen/2`, and `/1` for older hosts), twelve `clap.remote-controls` pages
 for the encoders, a timer for the page's animation, and the ARM flush-to-zero setting. Nothing in the MPC build
 changes with it. The [SP-16 control guide](docs/control-guides/sp16/README.md)
 covers the controls and encoder assignments.
@@ -454,29 +467,35 @@ That builds `build/Psychic-sp16.clap` for the unit and an arm64 Linux copy for t
 - the fingerprint against `tests/fingerprint-sp16.txt`. The 32-bit build rounds differently, so its 63 hashes are its
   own (all 63 differ from the MPC list); `make sp16-fingerprint-update` writes them.
 
-Each check in `tests/sp16.cpp` was seen to fail on a deliberately broken build (a gesture's end dropped, a page id
-repeated, a dirty rectangle left out, a timer left registered and so on).
+The panel tests catch missing gesture ends, duplicate page IDs, missing dirty rectangles and timers left
+registered. They also cover reactivation during a drag and a full event queue at the start of a gesture.
+
+The SP-16 conformance checker warns about the nine momentary controls under section 6.6. Psychic keeps
+their existing parameter IDs so older projects can still trigger them. A press returns to zero and the host
+saves it at rest.
 
 Package the ZIP with the sp16plugins packager. Its contents are dragged into the stick's `Plugins` folder: `Psychic.clap`,
 and the `Psychic` folder with the control guide and every licence in `docs/`.
 
 ```sh
-tools/package-sp16.sh ~/src/sp16plugins build/Psychic-sp16.clap build/Psychic-0.3.3-sp16.7-SP-16.zip
+tools/package-sp16.sh ~/src/sp16plugins build/Psychic-sp16.clap build/Psychic-0.3.5-sp16.1-SP-16.zip
 ```
 
 **Cost on the SP-16.** Guest instructions per audio callback of the unit binary under qemu-arm as a Cortex-A9, at
 44.1 kHz in 64-frame blocks and 120 BPM, from `tools/bench-sp16.sh` (the patches of `tools/bench.sh`, 4 seconds each).
 A 64-frame block lasts 1,451 µs.
 
-| Case | sp16.1 average | sp16.2 average | 0.3.2-sp16.2 average | 0.3.2-sp16.2 highest |
+| Case | 0.3.3-sp16.7 average | 0.3.3-sp16.7 highest | 0.3.5-sp16.1 average | 0.3.5-sp16.1 highest |
 |---|---:|---:|---:|---:|
-| Everything busy (the worst patch above) | 270,861 | 73,680 | 61,398 | 71,129 |
-| The default patch at 1/16 with a little Corrupt | 265,205 | 72,795 | 54,067 | 59,062 |
-| The same with Cutoff and Fold moving every 16 frames | 276,916 | 79,226 | 59,098 | 63,321 |
-| Stopped | 1,005 | 1,002 | 869 | 869 |
+| Everything busy (the patch above) | 61,520.9 | 71,235 | 60,283.4 | 70,660 |
+| The default patch at 1/16 with a little Corrupt | 54,187.3 | 59,196 | 52,620.0 | 57,458 |
+| The same with Cutoff and Fold moving every 16 frames | 59,210.0 | 63,457 | 58,961.3 | 63,031 |
+| Stopped | 981.6 | 982 | 929.6 | 930 |
 
-These are instructions, not time: cache misses and stalls are not in them, and the unit has not measured it. At one
-instruction a cycle the worst case would keep about 42 MHz of one core busy on average (0.3.1-sp16.2: 51 MHz; sp16.1: 187 MHz).
+When the controls have settled, the voice reuses the same coefficients until the next clock, event or
+block boundary. Moving controls retain their eight-frame update interval. Play and write heads skip
+division when they are already inside the current pattern. The counts omit cache stalls and other work
+on the device. Hardware timing remains unmeasured.
 
 In sp16.1 each callback made about 2,900 libm calls: `fmaxf` and `fminf` (the engine's clamp), `rintf` (2^x and the
 sine) and `floorf`. The MPC's ARMv8 has an instruction for each; ARMv7 has none. With the toolchain's libm, which does

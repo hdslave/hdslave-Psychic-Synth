@@ -676,6 +676,33 @@ bool readAll (const clap_istream* s, void* data, uint64_t size)
     return true;
 }
 
+// Under the main-thread exchange. Discard values and presses but keep the gesture brackets
+// already promised to the host. Only an accepted BEGIN reserves room for an END.
+void cancelPageEdits (Plugin& p)
+{
+#ifdef PSYCHIC_SP16
+    p.screen16.cancelDrag();
+    unsigned kept = p.taken;
+    for (unsigned n = p.taken; n != p.written; ++n)
+        if (p.commands[n % Plugin::pageCapacity].gesture)
+            p.commands[kept++ % Plugin::pageCapacity] = p.commands[n % Plugin::pageCapacity];
+    p.written = kept;
+    if (p.gesture16)
+    {
+        p.commands[p.written++ % Plugin::pageCapacity] = Plugin::Command ({ p.gestureId16, 0.0f, false }, 0, 2);
+        p.gesture16 = false;
+    }
+#else
+    p.taken = p.written;
+#endif
+    for (uint32_t i = 0; i < paramCount; ++i)
+    {
+        p.edits[i] = {};
+        p.feed.preview[i].store (ScreenFeed::noEdit, std::memory_order_release);
+    }
+    p.pageWaiting.store (p.taken != p.written, std::memory_order_release);
+}
+
 // Every value at once, and the buffer if `buffer` is given, from the main thread (a state or a preset loaded). Not
 // processing, the engine takes them now; otherwise at the next block, which it asks the host for: a host that let the
 // plug-in sleep (hdslaveOS, silent and no key held) would otherwise run it only at the next note, knob or Play, and a
@@ -688,38 +715,8 @@ void loadAll (Plugin& p, const float* values, const float* buffer = nullptr, boo
               values[paramIndex (ParamId::drone)]);
     lockMain (p);
     for (uint32_t i = 0; i < paramCount; ++i)
-    {
         p.values[i].store (values[i], std::memory_order_relaxed);
-        p.edits[i] = {};
-        p.feed.preview[i].store (ScreenFeed::noEdit, std::memory_order_release);
-    }
-#ifdef PSYCHIC_SP16
-    // The page's drag ends with the load: a MOVE after it must not recompute from the pre-load origin.
-    // The gesture end rides the queue's kept gestures below (not a second apply16): loadAll still holds
-    // lockMain here, and apply16 would take it again. Cancel whenever a drag is in progress, gesture
-    // begun or not: a finger down but not yet past the dead-zone has no gesture to end, but its MOVE
-    // after the load must still not recompute from the pre-load origin.
-    Sp16Edits dragEnd;
-    if (p.screen16.dragging ())
-    {
-        p.screen16.cancelDrag (dragEnd);
-        p.gesture16 = false;
-    }
-    // The page's queued values and presses go; its gestures stay, so the host still hears each begin with its end.
-    unsigned kept = p.taken;
-    for (unsigned n = p.taken; n != p.written; ++n)
-        if (p.commands[n % Plugin::pageCapacity].gesture)
-            p.commands[kept++ % Plugin::pageCapacity] = p.commands[n % Plugin::pageCapacity];
-    p.written = kept;
-    // The cancelled drag's end joins the kept gestures, after any begin already queued for its parameter.
-    for (int n = 0; n < dragEnd.count; ++n)
-        if (dragEnd.list[n].kind == Sp16Edit::end)
-            p.commands[p.written++ % Plugin::pageCapacity] = Plugin::Command ({ dragEnd.list[n].id, 0.0f, false }, 0, 2);
-    p.pageWaiting.store (p.taken != p.written, std::memory_order_release);
-#else
-    p.taken = p.written;
-    p.pageWaiting.store (false, std::memory_order_release);
-#endif
+    cancelPageEdits (p);
     if (buffer != nullptr)
     {
         for (uint32_t i = 0; i < seqStateCount; ++i)
@@ -744,6 +741,8 @@ void loadAll (Plugin& p, const float* values, const float* buffer = nullptr, boo
             p.engine.setBuffer (full, buffer);
         publishScreen (p);
     }
+    if (p.hostParams && p.hostParams->rescan)
+        p.hostParams->rescan (p.host, CLAP_PARAM_RESCAN_VALUES);
     requestPaint (p);
 }
 
@@ -793,9 +792,14 @@ bool stateLoad (const clap_plugin* plugin, const clap_istream* stream)
         buffered[i] = loaded[paramIndex (seqStateIds[i])];
     bool full = false;
     uint32_t bufferHeader[2] = {};
-    if (readAll (stream, tag, 4) && std::memcmp (tag, bufferTag, 4) == 0 && readAll (stream, bufferHeader, sizeof (bufferHeader))
-        && bufferHeader[1] <= 4096)
+    // Clean EOF here is a legacy values-only patch. Once the trailer starts, require all of it
+    // before applying anything, including when the host delivers one byte per read.
+    const int64_t first = stream->read (stream, tag, 1);
+    if (first != 0)
     {
+        if (first != 1 || ! readAll (stream, tag + 1, 3) || std::memcmp (tag, bufferTag, 4) != 0
+            || ! readAll (stream, bufferHeader, sizeof (bufferHeader)) || bufferHeader[1] > 4096)
+            return false;
         full = bufferHeader[0] != 0;
         for (uint32_t i = 0; i < bufferHeader[1]; ++i)
         {
@@ -829,9 +833,6 @@ bool presetFromLocation (const clap_plugin* plugin, uint32_t kind, const char*, 
     float values[paramCount];
     presetValuesOf (*preset, values);
     loadAll (p, values);
-    if (const auto* hostParams = static_cast<const clap_host_params*> (p.host->get_extension (p.host, CLAP_EXT_PARAMS)))
-        if (hostParams->rescan != nullptr)
-            hostParams->rescan (p.host, CLAP_PARAM_RESCAN_VALUES);
     if (hostPresets != nullptr && hostPresets->loaded != nullptr)
         hostPresets->loaded (p.host, kind, nullptr, key);
     return true;
@@ -934,26 +935,11 @@ void clearPlaying16 (Plugin& p)
 void pluginDeactivate (const clap_plugin* plugin)
 {
     auto& p = of (plugin);
-#ifdef PSYCHIC_SP16
-    // Queued page values/presses do not survive a deactivate/reactivate cycle: a stale value flushed after
-    // reactivation would be pushed to the host over its newer value, and a press's age is counted in
-    // rendered frames, which do not advance while inactive, so it would fire unprompted on waking.
-    // Gesture brackets stay queued (and close), mirroring loadAll. Commands queued while inactive
-    // (after this) are unaffected.
+    // A press or drag from the old activation must not fire over the next host values.
     lockMain (p);
-    unsigned kept = p.taken;
-    for (unsigned n = p.taken; n != p.written; ++n)
-        if (p.commands[n % Plugin::pageCapacity].gesture)
-            p.commands[kept++ % Plugin::pageCapacity] = p.commands[n % Plugin::pageCapacity];
-    p.written = kept;
-    for (uint32_t i = 0; i < paramCount; ++i)
-    {
-        p.edits[i].queued = 0;
-        p.edits[i].tell = false;
-        p.feed.preview[i].store (ScreenFeed::noEdit, std::memory_order_release);
-    }
-    p.pageWaiting.store (p.taken != p.written, std::memory_order_release);
+    cancelPageEdits (p);
     unlock (p);
+#ifdef PSYCHIC_SP16
     clearPlaying16 (p);
 #endif
     p.active = false;

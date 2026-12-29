@@ -385,7 +385,7 @@ public:
         for (auto& c : clocks)
             c = Clock {};
         for (auto& l : lanes)
-            l.play = -1, l.offset = 0, l.held = 0.0f, l.aligned = false, l.hit = false, l.previewAt = ~uint64_t (0), l.previewLevel = 0.0f, l.octaves = 0.0f;
+            l.play = -1, l.offset = 0, l.held = 0.0f, l.aligned = false, l.hitAt = -1, l.previewAt = ~uint64_t (0), l.previewLevel = 0.0f, l.octaves = 0.0f;
         laneShift[0] = laneShift[1] = cvShift;
         silenced = false;
 #if defined(PSYCHIC_SP16) && defined(__arm__)
@@ -412,7 +412,7 @@ public:
         {
             case clockDiv:
                 clocks[0].regridWanted = true;
-                clocks[1].regridWanted = ! ownClock2(); // Clock 2 on its own grid keeps it
+                if (! ownClock2()) clocks[1].regridWanted = true; // keep any pending Clock 2 edit
                 break;
             case clock2: clocks[1].regridWanted = true; break;
             case run: updateShift(); break;
@@ -549,6 +549,8 @@ public:
     {
         eg1.silence();
         eg2.silence();
+        // A quieter pad after a choke starts a new strike even on the very same sample.
+        for (auto& l : lanes) l.previewLevel = 0.0f;
         silenced = true;
     }
 
@@ -598,7 +600,9 @@ public:
         const int place = write ? writePlace (s) : lanes[s].play;
         if (place < 0) return 16;
         int lane, bit;
-        cellOf (s, place % ringLength (s), lane, bit);
+        // A length edit can leave the head past the new end until the next clock.
+        const int n = ringLength (s);
+        cellOf (s, place < n ? place : place % n, lane, bit);
         return lane * 8 + bit;
     }
 #ifdef PSYCHIC_SP16
@@ -612,7 +616,7 @@ public:
 #endif
     int64_t screenHitFrame (int s) const
     {
-        return running() && lanes[s].hit ? clocks[s == 1 && ownClock2() ? 1 : 0].at : -1;
+        return lanes[s].hitAt;
     }
 
     // Where the sequence's own count is: for a host that gives no song position (0 when it last stopped).
@@ -672,9 +676,9 @@ public:
                         clocks[0].at = (int64_t) now;
                         if (go)
                         {
-                            hit1 = lanes[0].hit = step (0, clocks[0].last);
+                            hit1 = step (0, clocks[0].last);
                             if (! own)
-                                hit2 = lanes[1].hit = step (1, clocks[0].last);
+                                hit2 = step (1, clocks[0].last);
                         }
                     }
                     if (due2)
@@ -682,7 +686,7 @@ public:
                         ++clocks[1].last;
                         clocks[1].at = (int64_t) now;
                         if (go)
-                            hit2 = lanes[1].hit = step (1, clocks[1].last);
+                            hit2 = step (1, clocks[1].last);
                     }
                     if (go)
                     {
@@ -729,7 +733,7 @@ private:
         int offset = 0;     // the play head's place less the song's (its clock count), round its ring
         float held = 0.0f;  // the CV of the last on bit the play head met: the sequencer's CV output
         bool aligned = false; // false after a Play or a jump: the next clock places the play head by the song
-        bool hit = false;   // its last step was on (it triggered)
+        int64_t hitAt = -1; // last audible gate on this lane, independent of its current clock
         uint64_t previewAt = ~uint64_t (0); // the frame (`now`) a step pad last gave its CV output a bit's CV
         float previewLevel = 0.0f;          // and that pad's velocity
         float octaves = 0.0f;               // the bank of the pad whose CV `held` is, in octaves (0 after a step)
@@ -760,7 +764,8 @@ private:
     int writePlace (int s) const
     {
         const int n = ringLength (s);
-        return (std::max (lanes[s].play, 0) + lanes[s].ahead) % n;
+        const int place = std::max (lanes[s].play, 0) + lanes[s].ahead;
+        return place < n ? place : place % n;
     }
 
     void setChained (bool on)
@@ -817,7 +822,10 @@ private:
     {
         if (chained && s == 1)
         {
-            lanes[1].play = (lanes[1].play + 1) % ringLength (1);
+            // A loop or jump can arrive before the next step records the head's new offset.
+            const int n = ringLength (1);
+            lanes[1].play = (lanes[1].play + 1) % n;
+            lanes[1].offset = (lanes[1].offset + 1) % n;
             return;
         }
         const int n = ringLength (s);
@@ -849,7 +857,10 @@ private:
         Lane& l = lanes[s];
         const int n = ringLength (s);
         if (placeBySong)
-            l.play = (int) ((((clock + l.offset) % n) + n) % n);
+        {
+            const int pos = (int) ((clock + l.offset) % n);
+            l.play = pos < 0 ? pos + n : pos;
+        }
         else
             l.play = (l.play + 1) % n;
         int lane, bit;
@@ -877,9 +888,11 @@ private:
     {
         Lane& l = lanes[s];
         const bool hit = moveOn (s, ! l.aligned, clock);
+        if (hit) l.hitAt = (int64_t) now;
         l.aligned = true;
         const int n = ringLength (s);
-        l.offset = (int) ((((int64_t) l.play - clock) % n + n) % n);
+        const int delta = (int) (((int64_t) l.play - clock) % n);
+        l.offset = delta < 0 ? delta + n : delta;
         const float corrupt = knob[s == 0 ? ParamId::corrupt1 : ParamId::corrupt2];
         if (corrupt > 0.0f)
         {
@@ -973,11 +986,14 @@ private:
             const int c = s == 1 && ownClock2() ? 1 : 0;
             if (! stood[c])
                 continue;
-            struck[s] = lanes[s].hit; // it sounded on the clock that played here
+            struck[s] = lanes[s].hitAt == clocks[c].at; // it sounded on the clock that played here
             on[s] = moveOn (s, true, b[c]);
             lanes[s].aligned = true;
-            newlyOn |= on[s] && ! lanes[s].hit;
-            lanes[s].hit |= on[s];
+            if (on[s] && ! struck[s])
+            {
+                newlyOn = true;
+                lanes[s].hitAt = clocks[c].at;
+            }
         }
         if (stood[0] || stood[1])
         {
@@ -1217,7 +1233,9 @@ private:
                     }
                 }
             }
-            const uint32_t chunk = std::min (frames - i, 8u - (tick & 7u));
+            // render() already splits at every clock and event. With controls at rest, reuse the
+            // same fixed coefficients for the rest of this span. Envelopes still move every sample.
+            const uint32_t chunk = dirty || moving ? std::min (frames - i, 8u - (tick & 7u)) : frames - i;
             tick += chunk;
             if (eg2.idle() && ! open() && decimator.silent())
             {

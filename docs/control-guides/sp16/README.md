@@ -39,7 +39,7 @@ The mint trace shows lane **A** and the orange trace shows lane **B**. Each dot 
 Tap a step to see its voltage and interval in semitones (**st**) after CV Range and Quantize, before pitch depth or transposition. An off step reads **Holds previous**. A step past Length reads **Outside loop**. The two live held voltages appear below until you save a comparison. You can always see them in **FLOW**. The staircase previews the repeating pattern. A pad can override the held voltage, and Corrupt can rewrite a step after it sounds.
 
 - **EDIT** starts selected. Tap a dot or the plot around it to select a step. Drag up or down to change its voltage. The full range takes 160 pixels of travel. A sideways drag leaves the pitch alone.
-- **DRAW** connects all the stored voltages with a smooth curve so you can write a whole lane in one stroke. Gates stay as they were. Touch the plot at the pitch you want, then sweep across it in either direction. Fast strokes fill the steps in between. Your finger stays assigned to the lane where it started. Tap **EDIT** to return to fine control. Leaving the page or loading a sound also turns off Draw.
+- **DRAW** connects all the stored voltages with a smooth curve so you can write a whole lane in one stroke. Gates stay as they were. Touch the plot at the pitch you want, then sweep across it in either direction. Fast strokes fill the steps in between. Your finger stays assigned to the lane where it started. Tap **EDIT** to return to fine control. Leaving the page, loading a sound or deactivating the plug-in returns you to **EDIT**. If you load a sound mid-stroke, lift your finger and touch again to edit it.
 - **Gates** work the same in both modes. Tap a numbered pad below the plot to switch the gate on or off. A colored line beneath the number marks an active gate. Steps past the lane length are dimmed.
 - **Selection** has a white frame. Turn the selector to step through all 16 positions. Push to flip the gate. Knobs 1–4 follow the selected group of steps, **A 1-4**, **A 5-8**, **B 1-4** or **B 5-8**. Knobs 5 and 6 adjust that lane’s CV range and length.
 - **Playback** lights a bar above each playing step. It flashes on a hit. Diamonds inside the gate pads mark the write heads. Both heads can share a step in a chained pattern.
@@ -59,7 +59,7 @@ Press and hold **HOLD TO COMPARE** to see the saved lanes in pink while the live
 | **ADV** | Moves both heads one step without striking the envelopes while the sequencers are stopped. |
 | **RESET** | Sets up both playheads to play step one on the next clock. |
 | **FLIP A**, **FLIP B** | Inverts the gate under that lane's write head. |
-| **SHIFT A**, **SHIFT B** | Rotates that lane right. With Chain on, SHIFT A rotates the whole loop and SHIFT B moves the B head one step ahead. |
+| **SHIFT A**, **SHIFT B** | Rotates that lane right. With Chain on, SHIFT A rotates the whole loop and SHIFT B moves the B head one step ahead. B keeps this offset when playback loops. |
 | **SAVE**, **RECALL** | Stores both lanes, or brings them back. |
 
 Tap a button to press it. A button cannot be dragged.

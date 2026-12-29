@@ -239,13 +239,9 @@ void ScreenSp16::close (Sp16Edits& out)
     pressed = -1;
 }
 
-void ScreenSp16::cancelDrag (Sp16Edits& out)
+void ScreenSp16::cancelDrag()
 {
-    // End the gesture only and mark the drag cancelled: the finger may still be down, so the slot/origin
-    // stay for the lift (its UP then finishes quietly), but MOVEs send nothing over the loaded values.
-    // Clearing the drag here would orphan the UP and lose the end.
-    if (gesture)
-        out.add (Sp16Edit::end, dragId);
+    // Consume the rest of an old touch without applying its position to the new sound.
     gesture = false;
     cancelled = drag != Drag::none;
     drawMode = false;
@@ -761,8 +757,10 @@ uint32_t ScreenSp16::render (uint32_t* pixels, int w, int h, int stride, uint32_
             if (lane >= 0)
             {
                 strip << live[bitsId (lane)] << live[lengthId (lane)];
-                for (int k = 0; k < 8; ++k)
-                    strip << live[cvId (lane * 8 + k)];
+                // Gates shows the mask and length alone. CV edits only change the plots.
+                if (id != bits1 && id != bits2)
+                    for (int k = 0; k < 8; ++k)
+                        strip << live[cvId (lane * 8 + k)];
             }
             paint (firstSlot + s, slotArea (s), strip.h, [&] (const Canvas& c) { paintSlot (c, s); });
         }

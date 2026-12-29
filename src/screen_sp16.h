@@ -55,9 +55,8 @@ class ScreenSp16
 
     void open (int w, int h);
     void close (Sp16Edits& out); // a drag still open ends here
-    // A state or preset loaded under a still-moving finger: end the drag (its gesture goes out through
-    // `out`) so the next MOVE cannot recompute from the pre-load origin over the loaded values.
-    void cancelDrag (Sp16Edits& out);
+    // Forget DRAW and the current touch. The host queue closes any accepted gesture.
+    void cancelDrag();
     bool touch (int phase, int x, int y, Sp16Edits& out);
     bool turn (int delta, Sp16Edits& out);
     bool push (Sp16Edits& out);
