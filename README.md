@@ -405,7 +405,7 @@ guards) and version 0.3.3 leave all 63 fingerprints as they were: no scenario lo
 
 ## Build for SP-16
 
-Version **0.3.3-sp16.4** is the edition for the SP-16 running DriftOS (32-bit ARM Linux, Cortex-A9).
+Version **0.3.3-sp16.5** is the edition for the SP-16 running DriftOS (32-bit ARM Linux, Cortex-A9).
 It is built from these sources with `PSYCHIC_SP16` defined. The engine, the CLAP id, the parameters (ids, ranges and
 choices), the presets and the state format are those of 0.3.3, so a state saved by one edition loads in the other. It
 has 0.3.3's fixes to the notes, jumps and reports the two share. The
@@ -422,7 +422,7 @@ Tap **FLOW** to follow the two held voltages into the voice. Watch the pitch and
 
 On **PATTERN**, **EDIT** shows how the voltage holds across off steps. Tap **DRAW** to sweep a shape across either sequencer.
 Tap a numbered pad to flip its gate. After **SAVE**, press **HOLD TO COMPARE** to see the saved pattern until you lift your finger.
-**VOICE** and **SEQ** have six vertical strips per bank. DriftOS shows each parameter name and value below its strip. The strip explains how that control affects the sound or pattern.
+**VOICE** and **SEQ** have six vertical strips per bank. DriftOS shows each parameter name and value below its strip. Touch a fader to see the exact value in place of the plot. The title and the hint below the fader stay visible as you adjust it.
 The step banks also put CV range and length on knobs 5 and 6. Each lane’s settings bank puts its clock on knob 6.
 
 ![The six oscillator strips above their parameter names in DriftOS Classic](docs/control-guides/sp16/voice-osc.png)
@@ -461,7 +461,7 @@ Package the ZIP with the sp16plugins packager. Its contents are dragged into the
 and the `Psychic` folder with the control guide and every licence in `docs/`.
 
 ```sh
-tools/package-sp16.sh ~/src/sp16plugins build/Psychic-sp16.clap build/Psychic-0.3.3-sp16.4-SP-16.zip
+tools/package-sp16.sh ~/src/sp16plugins build/Psychic-sp16.clap build/Psychic-0.3.3-sp16.5-SP-16.zip
 ```
 
 **Cost on the SP-16.** Guest instructions per audio callback of the unit binary under qemu-arm as a Cortex-A9, at

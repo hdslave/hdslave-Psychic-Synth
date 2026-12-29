@@ -40,7 +40,7 @@ Tap a step to see its voltage and interval in semitones (**st**) after CV Range 
 
 - **EDIT** starts selected. Tap a dot or the plot around it to select a step. Drag up or down to change its voltage. The full range takes 160 pixels of travel. A sideways drag leaves the pitch alone.
 - **DRAW** connects all the stored voltages with a smooth curve so you can write a whole lane in one stroke. Gates stay as they were. Touch the plot at the pitch you want, then sweep across it in either direction. Fast strokes fill the steps in between. Your finger stays assigned to the lane where it started. Tap **EDIT** to return to fine control. Leaving the page or loading a sound also turns off Draw.
-- **Gates** work the same in both modes. Tap a numbered pad below the plot to switch the gate on or off. A filled pad and solid dot mean on. Steps past the lane length are dimmed.
+- **Gates** work the same in both modes. Tap a numbered pad below the plot to switch the gate on or off. A colored line beneath the number marks an active gate. Steps past the lane length are dimmed.
 - **Selection** has a white frame. Turn the selector to step through all 16 positions. Push to flip the gate. Knobs 1–4 follow the selected group of steps, **A 1-4**, **A 5-8**, **B 1-4** or **B 5-8**. Knobs 5 and 6 adjust that lane’s CV range and length.
 - **Playback** lights a bar above each playing step. It flashes on a hit. Diamonds inside the gate pads mark the write heads. Both heads can share a step in a chained pattern.
 - **Shortcuts** take you straight to the relevant bank. Tap the **A** or **B** label at left to edit length, corruption, range, write head and gates. Tap the clock or scale above the plot for **SEQ → CLOCK**. The eye turns once every four beats during playback.
@@ -72,7 +72,7 @@ Tap **VOICE** to shape the sound or **SEQ** to set up the sequencers. Tap a bank
 
 Each of the six vertical strips lines up with a knob. **Read the parameter names in the DriftOS knob row** below the editor. The first strip on the left follows knob 1, the last strip on the right follows knob 6.
 
-Read the two short lines on a strip to see what the control affects and how it is set. Touch a fader to see its exact value. Release to see the explanation again. The mini plots illustrate the settings. The bars on step pages show stored voltages. A white mark picks out the step.
+Look above each plot to see what the fader controls. The line below the fader describes the current setting. Touch the fader to replace the plot with the exact value. Both lines stay visible as you drag. Lift your finger to see the plot again. On the step pages, the bars show stored voltages and a white mark picks out the step.
 
 - **A > sine** and **B > mod** set pitch depth. **QTZ** passes the full intervals. Turning down shrinks them even when the sequencer is quantized.
 - **EG1 > sine** and **EG1 > mod** describe the beginning of a note. A positive amount starts high and falls back to pitch. A negative amount starts low and rises back.
@@ -80,7 +80,7 @@ Read the two short lines on a strip to see what the control affects and how it i
 
 - **Drag a fader vertically** to move it with your finger. For smaller adjustments on continuous controls, start above the fader or drag sideways. Up or right raises the value. Down or left lowers it. The first movement sets the direction and keeps that strip selected until you lift.
 - **Tap a stepped control** to cycle its values, or drag it one step per 16 pixels. A tap at the last value wraps to the first.
-- **Tap a numbered gate** in the fifth strip on SEQ A or SEQ B to flip that bit. The sixth strip sets Clock Div on A and Clock 2 on B.
+- **Tap a numbered gate** in the fifth strip on SEQ A or SEQ B to switch it on or off. The count below the pads includes only gates within the loop. The sixth strip sets Clock Div on A and Clock 2 on B.
 - On the four **step pages**, the first four strips set individual voltages. The final two set the CV range and length of the same lane, so you can change the span or shorten a pattern without switching pages.
 
 ![SEQ A with eight gate pads and the live pattern](seq-a.png)

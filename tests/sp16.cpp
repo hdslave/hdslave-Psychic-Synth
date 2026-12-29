@@ -356,7 +356,7 @@ void testDescriptorAndExtensions()
     CHECK (factory->get_plugin_count (factory) == 1);
     const auto* d = factory->get_plugin_descriptor (factory, 0);
     CHECK (d && std::strcmp (d->id, "com.hdslave.psychic") == 0);
-    CHECK (d && std::strcmp (d->version, "0.3.3-sp16.4") == 0);
+    CHECK (d && std::strcmp (d->version, "0.3.3-sp16.5") == 0);
     Inst i;
     CHECK (i.screen->struct_size >= sizeof (sixteen_plugin_screen_t) && i.screen->version == SIXTEEN_SCREEN_VERSION);
     CHECK (i.p->get_extension (i.p, CLAP_EXT_REMOTE_CONTROLS_COMPAT) == i.remote);
@@ -1127,8 +1127,11 @@ void testFlow()
     jump (420, 152, 4);
     jump (611, 120, 5);
     jump (60, 209, 2);
+    jump (190, 209, 2); // right edge of the wider mixer
     jump (293, 197, 3);
     jump (293, 238, 4);
+    jump (540, 238, 4); // share readout is part of the filter path
+    jump (610, 207, 5);
     jump (700, 207, 5);
     map();
     paint();
@@ -1490,6 +1493,13 @@ void testStripAlignment()
         for (int slot = 0; slot < 6; ++slot)
         {
             const int cx = L::slotCentre (slot), y = L::slotY0;
+            // Measure the panel itself between the title and plot. The two end
+            // strips have less touch space, but must have the same visual margins.
+            int leftEdge = s.w, rightEdge = -1;
+            for (int x = L::divider (slot); x < L::divider (slot + 1); ++x)
+                if (s.px[size_t ((y + 26) * s.stride + x)] == 0xff1c1c32)
+                    leftEdge = std::min (leftEdge, x), rightEdge = x + 1;
+            CHECK (cx - leftEdge == rightEdge - cx && rightEdge - leftEdge == L::panelW);
             // The dark plot is bounded by its well. Text, caps and gate pads
             // all have brighter pixels than the strip background.
             auto checkBand = [&] (const char* name, int top, int bottom, bool well = false) {
@@ -1511,18 +1521,20 @@ void testStripAlignment()
                     std::printf ("page %d strip %d %s offset %.1f px\n", page, slot + 1, name, error);
                 CHECK (aligned);
             };
-            checkBand ("plot", 5, 42, true);
+            checkBand ("title", 3, 25);
+            checkBand ("hint", 174, 194);
             if ((page == 6 || page == 7) && slot == 4)
             {
-                checkBand ("gates", 54, 188);
+                checkBand ("gates", 27, 170);
                 continue;
             }
-            checkBand ("title", 46, 64);
-            checkBand ("hint", 65, 80);
-            checkBand ("fader", 81, 191);
+            checkBand ("plot", 27, 63, true);
+            checkBand ("fader", 67, 171);
             CHECK (i.touch (SIXTEEN_TOUCH_DOWN, cx, y + 20));
             CHECK (i.render (s, false, rects) > 0);
-            checkBand ("held value", 46, 80);
+            checkBand ("held title", 3, 25);
+            checkBand ("held value", 27, 63);
+            checkBand ("held hint", 174, 194);
             CHECK (i.touch (SIXTEEN_TOUCH_UP, cx, y + 20));
             i.flush();
         }
